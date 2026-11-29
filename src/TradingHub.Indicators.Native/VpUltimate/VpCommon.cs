@@ -94,14 +94,8 @@ public static class Vp
     /// <summary>Precio medio ponderado por volumen de la vela (de su footprint; sin él, HLC/3).</summary>
     public static decimal CandleVwap(IndicatorCandle c)
     {
-        decimal pv = 0, v = 0;
-        foreach (var l in c.GetAllPriceLevels())
-        {
-            pv += l.Price * l.Volume;
-            v += l.Volume;
-        }
-
-        return v > 0 ? pv / v : (c.High + c.Low + c.Close) / 3;
+            decimal vwap = c.VWAP;
+        return vwap > 0 ? vwap : (c.High + c.Low + c.Close) / 3;
     }
 
     /// <summary>
