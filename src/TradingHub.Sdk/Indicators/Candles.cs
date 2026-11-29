@@ -120,6 +120,7 @@ namespace TradingHub.Indicators
         {
             get
             {
+                if (_c.FootprintVolume > 0) return (_c.FootprintRowVolumeSum * _series.RowSize) / _c.FootprintVolume;
                 decimal pv = 0, v = 0;
                 foreach (var l in GetAllPriceLevels())
                 {
