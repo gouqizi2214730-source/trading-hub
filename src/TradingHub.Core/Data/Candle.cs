@@ -37,7 +37,8 @@ public sealed class Candle
     /// <summary>Fila con más volumen (POC de la vela).</summary>
     public long PocRow;
     public decimal PocVolume;
-
+    public decimal FootprintRowVolumeSum;
+    public decimal FootprintVolume;
     /// <summary>Volumen operado en esta vela por la operación más grande (para filtros de "big trades").</summary>
     public decimal MaxTradeVolume;
 
@@ -106,7 +107,9 @@ public sealed class Candle
 
             level.Trades++;
             level.LastTimeTicks = timeTicks;
-
+            FootprintRowVolumeSum += row * volume;
+            FootprintVolume += volume;
+            
             var lv = level.Volume;
             if (lv > PocVolume || (lv == PocVolume && row == PocRow))
             {
