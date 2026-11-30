@@ -305,11 +305,15 @@ public sealed class DomRenderer
         }
         else if (!s.AutoStep && dom.Step != Math.Max(1, s.ManualStep)) dom.Step = Math.Max(1, s.ManualStep);
 
-        long lastTicks = dom.Data.Trades.Count > 0 ? dom.Data.Trades.GetPriceTicks(dom.Data.Trades.Count - 1) : (book.HasBid ? book.BestBidTicks : 0);
-        long lastRow = dom.RowOf(lastTicks);
-        long centerRow = dom.RowOf(dom.CenterTicks);
-        // recentra si el precio se va del tercio central
-        if (dom.CenterTicks == 0 || (dom.AutoCenter && Math.Abs(lastRow - centerRow) > _rows / 3)) dom.CenterTicks = lastRow * dom.Step;
+        long lastTicks = dom.Data.Trades.Count > 0
+    ? dom.Data.Trades.GetPriceTicks(dom.Data.Trades.Count - 1)
+: (book.HasBid && book.HasAsk ? (book.BestBidTicks + book.BestAskTicks) / 2 : (book.HasBid ? book.BestBidTicks : 0));
+    long lastRow = dom.RowOf(lastTicks);
+        long anchorRow = lastTicks > 0
+            ? lastRow
+            : (book.HasBid && book.HasAsk ? (dom.RowOf(book.BestBidTicks) + dom.RowOf(book.BestAskTicks)) / 2 : lastRow);
+        // Bloqueo centrado estricto (居中锁定): cuando AutoCenter está activo, fija la fila central en el precio/spread actual en cada cuadro
+        if (dom.CenterTicks == 0 || dom.AutoCenter) dom.CenterTicks = anchorRow * dom.Step;
 
         long center = dom.RowOf(dom.CenterTicks);
         _topRow = center + _rows / 2;
@@ -683,6 +687,13 @@ public sealed class DomRenderer
         string head = $"{UiText.Tr("Spread")} {inst.FormatPrice(spread)} ({(double)(spread / mid) * 1e4:0.0} bp) · ×{dom.Step} tick";
         _text.Color = t.TextDim;
         canvas.DrawUiText(head, 6, y1, font, _text);
+        string lockText = dom.AutoCenter ? UiText.Tr("🔒 居中锁定") : UiText.Tr("▲ 点击锁定居中");
+        float lockW = RenderContext.MeasureWidth(font, lockText);
+        if (_width - lockW - 8 > RenderContext.MeasureWidth(font, head) + 12)
+        {
+            _text.Color = dom.AutoCenter ? t.LastPriceUp : new SKColor(242, 181, 58);
+            canvas.DrawUiText(lockText, _width - lockW - 6, y1, font, _text);
+        }
         float x = 6;
         var bidC = C(dom.Settings.BidColor).WithAlpha(255);
         var askC = C(dom.Settings.AskColor).WithAlpha(255);
