@@ -14,7 +14,19 @@ public sealed class DomView : SkiaView
     private readonly DomRenderer _renderer = new();
     private float? _mouseY;
 
-    public DomModel? Dom { get; set; }
+    private DomModel? _dom;
+
+    public DomModel? Dom
+    {
+        get => _dom;
+        set
+        {
+            _dom = value;
+            if (value != null) AutoCenterChanged?.Invoke(value.AutoCenter);
+        }
+    }
+
+    public event Action<bool>? AutoCenterChanged;
 
     protected override void Draw(SKCanvas canvas, float width, float height)
     {
@@ -31,7 +43,17 @@ public sealed class DomView : SkiaView
     {
         base.OnPointerPressed(e);
         if (Dom == null) return;
-        if (e.ClickCount >= 2) Recenter();
+        if (e.ClickCount >= 2)
+        {
+            Recenter();
+            return;
+        }
+        var pos = e.GetPosition(this);
+        if (pos.Y <= _renderer.HeaderHeight)
+        {
+            if (!Dom.AutoCenter) Recenter();
+            else if (pos.X >= Bounds.Width - 110) ToggleAutoCenter();
+        }
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)
@@ -52,7 +74,9 @@ public sealed class DomView : SkiaView
     {
         base.OnPointerWheelChanged(e);
         if (Dom == null) return;
+        bool wasAuto = Dom.AutoCenter;
         _renderer.Scroll(Dom, (int)Math.Round(e.Delta.Y * 3));
+        if (wasAuto && !Dom.AutoCenter) AutoCenterChanged?.Invoke(false);
         e.Handled = true;
         InvalidateVisual();
     }
@@ -60,8 +84,21 @@ public sealed class DomView : SkiaView
     public void Recenter()
     {
         if (Dom == null) return;
-        Dom.AutoCenter = Dom.Settings.AutoCenter;
+        Dom.AutoCenter = true;
+        Dom.Settings.AutoCenter = true;
         Dom.CenterTicks = 0;
+        AutoCenterChanged?.Invoke(true);
+        InvalidateVisual();
+    }
+
+    public void ToggleAutoCenter()
+    {
+        if (Dom == null) return;
+        bool next = !Dom.AutoCenter;
+        Dom.AutoCenter = next;
+        Dom.Settings.AutoCenter = next;
+        if (next) Dom.CenterTicks = 0;
+        AutoCenterChanged?.Invoke(next);
         InvalidateVisual();
     }
 
@@ -71,6 +108,7 @@ public sealed class DomView : SkiaView
         if (Dom == null) return;
         Dom.Settings = settings;
         Dom.AutoCenter = settings.AutoCenter;
+        AutoCenterChanged?.Invoke(settings.AutoCenter);
         InvalidateVisual();
     }
 }
