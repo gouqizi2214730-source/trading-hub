@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Authors>ralphtradesz</Authors>
     <Product>KVP</Product>
+    <AssemblyTitle>KVP</AssemblyTitle>
     <Version>1.2.0</Version>
     <NoWarn>$(NoWarn);CA1416;CS1591</NoWarn>
     <AvaloniaVersion>11.3.22</AvaloniaVersion>
