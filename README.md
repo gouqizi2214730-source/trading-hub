@@ -25,7 +25,7 @@
 
 <div align="center">
 
-# Trading Hub
+# KVP
 
 **La plataforma de trading gratis y de código abierto que corre 100 % en tu computadora: Mac y Windows.**
 Gráficos con footprint, operación con DOM, backtesting profesional anti-sobreoptimización y estrategias con IA,
