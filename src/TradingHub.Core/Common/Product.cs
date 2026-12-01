@@ -12,7 +12,7 @@ public static class Product
     public const string UpstreamName = "Trading Hub";
 
     /// <summary>El texto con el nombre de esta edición en lugar del original («Abrir Trading Hub» → «Abrir KVP»).</summary>
-    public static string Brand(string text) => text.Contains(UpstreamName, StringComparison.Ordinal) ? text.Replace(UpstreamName, Name, StringComparison.Ordinal) : text;
+    public static string Brand(string text) => text.Contains(UpstreamName, StringComparison.OrdinalIgnoreCase) ? text.Replace(UpstreamName, Name, StringComparison.OrdinalIgnoreCase) : text;
 
     /// <summary>
     /// Las carpetas de la edición anterior (%APPDATA%\Trading Hub, Documentos\Trading Hub) pasan a llamarse como esta
