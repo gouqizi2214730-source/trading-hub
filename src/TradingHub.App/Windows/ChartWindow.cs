@@ -66,7 +66,7 @@ internal sealed class ChartWindow : Window
     /// <summary>True si el gráfico volvió a la ventana principal (al cerrar no se descarta).</summary>
     public bool Released { get; private set; }
 
-    public void UpdateTitle() => Title = $"Trading Hub — {Chart.Caption}";
+    public void UpdateTitle() => Title = $"{TradingHub.Common.Product.Name} — {Chart.Caption}";
 
     /// <summary>Suelta el marco del gráfico para que vuelva a una pestaña.</summary>
     public void ReleaseChart()
