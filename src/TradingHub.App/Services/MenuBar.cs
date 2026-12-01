@@ -108,7 +108,7 @@ internal sealed class MenuBar
 
     private List<MenuLine> MenuLines()
     {
-        var lines = new List<MenuLine> { new("hdr", $"Trading Hub · {_main.ConnectionSummary}") };
+        var lines = new List<MenuLine> { new("hdr", $"{TradingHub.Common.Product.Name} · {_main.ConnectionSummary}") };
         int sep = 0;
         void Sep() => lines.Add(new MenuLine($"sep{++sep}", null));
 
@@ -172,7 +172,7 @@ internal sealed class MenuBar
         if (lines.Select(l => l.Key).SequenceEqual(_menuItems.Select(m => m.Key)))
         {
             for (int i = 0; i < lines.Count; i++)
-                if (_menuItems[i].Item is NativeMenuItem mi && mi.Header != lines[i].Text) mi.Header = lines[i].Text;
+                if (_menuItems[i].Item is NativeMenuItem mi && lines[i].Text is { } txt && mi.Header != Localization.Lang.T(txt)) mi.Header = Localization.Lang.T(txt);
             return;
         }
 
@@ -184,7 +184,7 @@ internal sealed class MenuBar
             if (line.Text == null) item = new NativeMenuItemSeparator();
             else
             {
-                var mi = new NativeMenuItem { Header = line.Text, IsEnabled = line.Enabled };
+                var mi = new NativeMenuItem { Header = Localization.Lang.T(line.Text), IsEnabled = line.Enabled };
                 if (line.Click is { } click) mi.Click += (_, _) => Dispatcher.UIThread.Post(click);
                 item = mi;
             }
