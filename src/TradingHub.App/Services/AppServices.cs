@@ -219,6 +219,21 @@ public sealed class AppSettings
     /// <summary>Horas de libro que se mantienen en memoria para el mapa de calor.</summary>
     public int LiquidityHours { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 72 : 12;
 
+    /// <summary>Minutos recientes de libro conservados a resolución completa antes de compactar.</summary>
+    public int LiquidityHighResMinutes { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 1440 : 180;
+
+    /// <summary>Intervalo en segundos entre fotos del libro en vivo.</summary>
+    public int LiquiditySampleSeconds { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 2 : 3;
+
+    /// <summary>Niveles de precio guardados por cada lado del libro (bid / ask).</summary>
+    public int LiquidityLevelsPerSide { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 250 : 100;
+
+    /// <summary>Intervalo en segundos de cada bloque compactado para historia de libro más antigua.</summary>
+    public int LiquidityOverviewBucketSeconds { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 15 : 30;
+
+    /// <summary>Presupuesto máximo de memoria RAM en MiB por instrumento para el historial del libro.</summary>
+    public int LiquidityMaxMemoryMb { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 1024 : 64;
+
     // velas automáticas: historia en velas bajada y al día en segundo plano (ver KlineKeeper)
     public bool KlineKeepEnabled { get; set; }
     public bool KlineKeepAuto { get; set; } = true;
@@ -502,7 +517,12 @@ public sealed class AppServices
         Connections.ApplyExternalData();
         Connections.Changed += Connections.ApplyExternalData;
         TradingHub.Data.LiquidityHistory.Enabled = Settings.RecordLiquidity;
-        TradingHub.Data.LiquidityHistory.KeepHours = Math.Clamp(Math.Max(Settings.LiquidityHours, TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 72 : 12), 1, 168);
+        TradingHub.Data.LiquidityHistory.KeepHours = Math.Clamp(Settings.LiquidityHours, 1, 336);
+        TradingHub.Data.LiquidityHistory.HighResMinutes = Math.Clamp(Settings.LiquidityHighResMinutes, 15, 10080);
+        TradingHub.Data.LiquidityHistory.SampleSeconds = Math.Clamp(Settings.LiquiditySampleSeconds, 1, 30);
+        TradingHub.Data.LiquidityHistory.LevelsPerSide = Math.Clamp(Settings.LiquidityLevelsPerSide, 20, 1000);
+        TradingHub.Data.LiquidityHistory.OverviewBucketSeconds = Math.Clamp(Settings.LiquidityOverviewBucketSeconds, 5, 300);
+        TradingHub.Data.LiquidityHistory.MaxMemoryBytes = Math.Clamp((long)Settings.LiquidityMaxMemoryMb, 16L, 8192L) * 1024L * 1024L;
         TradingHub.Compute.GpuCompute.Mode = Settings.GpuMode == "off" ? "off" : "auto";
         // resultados ya calculados de los indicadores (junto a los datos de mercado: sobreviven a actualizaciones)
         TradingHub.Indicators.ResultCache.Root = Path.Combine(DataLocation.Root, "IndicatorCache");

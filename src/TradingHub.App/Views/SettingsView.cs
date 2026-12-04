@@ -147,6 +147,84 @@ internal sealed class SettingsView : UserControl, IPage
             // sin el dato
         }
 
+        var liqHighRes = new ComboBox { MinWidth = 200 };
+        foreach (var (mins, label) in new[] { (60, "1 hora (60 min)"), (180, "3 horas (180 min)"), (360, "6 horas (360 min)"), (720, "12 horas (720 min)"), (1440, "24 horas (1 día)"), (2880, "48 horas (2 días)"), (4320, "72 horas (3 días)") })
+            liqHighRes.Items.Add(new ComboBoxItem { Content = label, Tag = mins });
+        liqHighRes.SelectedItem = liqHighRes.Items.OfType<ComboBoxItem>().OrderBy(i => Math.Abs((int)i.Tag! - s.LiquidityHighResMinutes)).First();
+        liqHighRes.SelectionChanged += (_, _) =>
+        {
+            if (liqHighRes.SelectedItem is not ComboBoxItem { Tag: int m }) return;
+            s.LiquidityHighResMinutes = m;
+            s.Save();
+            TradingHub.Data.LiquidityHistory.HighResMinutes = m;
+            _status("Mapa de calor: ventana de alta resolución actualizada");
+        };
+
+        var liqKeepHours = new ComboBox { MinWidth = 200 };
+        foreach (var (hrs, label) in new[] { (6, "6 horas"), (12, "12 horas"), (24, "24 horas (1 día)"), (48, "48 horas (2 días)"), (72, "72 horas (3 días)"), (168, "168 horas (7 días)") })
+            liqKeepHours.Items.Add(new ComboBoxItem { Content = label, Tag = hrs });
+        liqKeepHours.SelectedItem = liqKeepHours.Items.OfType<ComboBoxItem>().OrderBy(i => Math.Abs((int)i.Tag! - s.LiquidityHours)).First();
+        liqKeepHours.SelectionChanged += (_, _) =>
+        {
+            if (liqKeepHours.SelectedItem is not ComboBoxItem { Tag: int h }) return;
+            s.LiquidityHours = h;
+            s.Save();
+            TradingHub.Data.LiquidityHistory.KeepHours = h;
+            _status("Mapa de calor: horas totales en memoria actualizadas");
+        };
+
+        var liqSampleSec = new ComboBox { MinWidth = 200 };
+        foreach (var (sec, label) in new[] { (1, "1 segundo"), (2, "2 segundos"), (3, "3 segundos"), (5, "5 segundos"), (10, "10 segundos") })
+            liqSampleSec.Items.Add(new ComboBoxItem { Content = label, Tag = sec });
+        liqSampleSec.SelectedItem = liqSampleSec.Items.OfType<ComboBoxItem>().OrderBy(i => Math.Abs((int)i.Tag! - s.LiquiditySampleSeconds)).First();
+        liqSampleSec.SelectionChanged += (_, _) =>
+        {
+            if (liqSampleSec.SelectedItem is not ComboBoxItem { Tag: int sec }) return;
+            s.LiquiditySampleSeconds = sec;
+            s.Save();
+            TradingHub.Data.LiquidityHistory.SampleSeconds = sec;
+            _status("Mapa de calor: intervalo de muestreo actualizado");
+        };
+
+        var liqLevels = new ComboBox { MinWidth = 200 };
+        foreach (var (lv, label) in new[] { (50, "50 niveles por lado"), (100, "100 niveles por lado"), (150, "150 niveles por lado"), (250, "250 niveles por lado"), (500, "500 niveles por lado") })
+            liqLevels.Items.Add(new ComboBoxItem { Content = label, Tag = lv });
+        liqLevels.SelectedItem = liqLevels.Items.OfType<ComboBoxItem>().OrderBy(i => Math.Abs((int)i.Tag! - s.LiquidityLevelsPerSide)).First();
+        liqLevels.SelectionChanged += (_, _) =>
+        {
+            if (liqLevels.SelectedItem is not ComboBoxItem { Tag: int lv }) return;
+            s.LiquidityLevelsPerSide = lv;
+            s.Save();
+            TradingHub.Data.LiquidityHistory.LevelsPerSide = lv;
+            _status("Mapa de calor: niveles de profundidad por lado actualizados");
+        };
+
+        var liqOverviewSec = new ComboBox { MinWidth = 200 };
+        foreach (var (sec, label) in new[] { (10, "10 segundos"), (15, "15 segundos"), (30, "30 segundos"), (60, "60 segundos (1 min)") })
+            liqOverviewSec.Items.Add(new ComboBoxItem { Content = label, Tag = sec });
+        liqOverviewSec.SelectedItem = liqOverviewSec.Items.OfType<ComboBoxItem>().OrderBy(i => Math.Abs((int)i.Tag! - s.LiquidityOverviewBucketSeconds)).First();
+        liqOverviewSec.SelectionChanged += (_, _) =>
+        {
+            if (liqOverviewSec.SelectedItem is not ComboBoxItem { Tag: int sec }) return;
+            s.LiquidityOverviewBucketSeconds = sec;
+            s.Save();
+            TradingHub.Data.LiquidityHistory.OverviewBucketSeconds = sec;
+            _status("Mapa de calor: intervalo de compactación actualizado");
+        };
+
+        var liqMaxMem = new ComboBox { MinWidth = 200 };
+        foreach (var (mb, label) in new[] { (64, "64 MB"), (128, "128 MB"), (256, "256 MB"), (512, "512 MB"), (1024, "1 GB (1024 MB)"), (2048, "2 GB (2048 MB)"), (4096, "4 GB (4096 MB)") })
+            liqMaxMem.Items.Add(new ComboBoxItem { Content = label, Tag = mb });
+        liqMaxMem.SelectedItem = liqMaxMem.Items.OfType<ComboBoxItem>().OrderBy(i => Math.Abs((int)i.Tag! - s.LiquidityMaxMemoryMb)).First();
+        liqMaxMem.SelectionChanged += (_, _) =>
+        {
+            if (liqMaxMem.SelectedItem is not ComboBoxItem { Tag: int mb }) return;
+            s.LiquidityMaxMemoryMb = mb;
+            s.Save();
+            TradingHub.Data.LiquidityHistory.MaxMemoryBytes = (long)mb * 1024L * 1024L;
+            _status("Mapa de calor: presupuesto de memoria por instrumento actualizado");
+        };
+
         var data = Section("Datos", MaterialIconKind.DatabaseOutline,
             Setting("Grabar lo que llega en vivo", "Guarda cada operación recibida para reabrir gráficos al instante, hacer replay y backtests.", record),
             Setting("Resumen de la historia más vieja",
@@ -156,8 +234,14 @@ internal sealed class SettingsView : UserControl, IPage
                 Switch(s.EstimateDeltaFromShape, v => { s.EstimateDeltaFromShape = v; TradingHub.Data.KlineHistory.EstimateDeltaFromShape = v; })),
             Setting("Aceleración por GPU (CUDA / OpenCL)", "Los perfiles de volumen sobre millones de operaciones (perfil de rango fijo, composites) se agrupan en la placa de video si hay una compatible (NVIDIA con CUDA, o cualquiera con OpenCL); si no, en todos los núcleos de la CPU. El resultado es idéntico. " + GpuText(),
                 Switch(s.GpuMode != "off", v => { s.GpuMode = v ? "auto" : "off"; TradingHub.Compute.GpuCompute.Mode = s.GpuMode; })),
-            Setting("Libro de órdenes guardado (mapa de calor de liquidez)", "Mientras un gráfico está abierto se guarda una foto del libro cada 3 segundos (hasta 100 niveles por lado; un libro más profundo se resume en tramos). Alimenta el mapa de calor de liquidez (menú del gráfico) y el indicador «Delta del libro de órdenes». Unos 30-50 MB por día e instrumento en la carpeta de datos (Liquidez).",
+            Setting("Libro de órdenes guardado (mapa de calor de liquidez)", "Mientras un gráfico está abierto se guarda una foto del libro periódicamente. Alimenta el mapa de calor de liquidez (menú del gráfico) y el indicador «Delta del libro de órdenes».",
                 Switch(s.RecordLiquidity, v => { s.RecordLiquidity = v; TradingHub.Data.LiquidityHistory.Enabled = v; })),
+            Setting("Ventana reciente de alta resolución del libro", "Cuánto tiempo reciente del libro de órdenes se mantiene sin compactar a máxima resolución (cada foto intacta). Lo más antiguo se compacta automáticamente conservando los picos de liquidez.", liqHighRes),
+            Setting("Horas totales del libro en memoria", "Cuántas horas hacia atrás de historial del libro de órdenes se conservan en memoria RAM y se cargan del disco al abrir un gráfico.", liqKeepHours),
+            Setting("Intervalo de muestreo del libro", "Cada cuántos segundos se toma una foto en vivo del libro de órdenes (menor intervalo = mayor resolución temporal en el mapa de calor).", liqSampleSec),
+            Setting("Niveles del libro por lado (Bid / Ask)", "Cuántos niveles de precio se guardan para compras y para ventas en cada foto del libro (250 por lado = 500 niveles en total).", liqLevels),
+            Setting("Tramo de compactación del libro antiguo", "Intervalo de tiempo en que se agrupan las fotos del libro más antiguas que la ventana reciente de alta resolución.", liqOverviewSec),
+            Setting("Presupuesto de memoria del libro por mercado", "Máximo de memoria RAM dedicada al historial del libro de órdenes por cada mercado abierto antes de descartar las muestras más viejas.", liqMaxMem),
             Setting("Footprint en la historia", "Cuánto hacia atrás la historia trae cada operación. Lo más viejo que tengas bajado en Datos se carga resumido (ver «Resumen de la historia más vieja»), con footprint y perfil en filas de ~1 punto básico; la primera vez arma un resumen por día y después abre al instante. Sin ticks bajados, lo viejo llega en velas y se ve sin footprint. Del exchange se traen solos hasta 30 días; para más, bajalos en Datos. Lo que no entra en la memoria se carga resumido.", tickHistory),
             BuildMarketDataFolder(),
             FolderRow("Carpeta de datos", $"{AppPaths.Root} · ajustes, conexiones, espacio de trabajo, cuentas, backtests y estrategias en vivo",
