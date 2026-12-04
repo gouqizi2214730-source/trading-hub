@@ -67,24 +67,44 @@ public sealed class LiquidityHistory
 
     public static bool Enabled { get; set; } = true;
 
-    /// <summary>Niveles guardados por lado; un libro más profundo se resume en tramos de varios ticks.</summary>
-    public static int LevelsPerSide { get; set; } = 100;
-    public static int SampleSeconds { get; set; } = 3;
+    /// <summary>RAM total detectada en la máquina en GiB (para escalar automáticamente en equipos de 64 GB+).</summary>
+    public static double DetectedRamGiB { get; } = DetectSystemRamGiB();
 
-    /// <summary>Horas que se mantienen en memoria.</summary>
-    public static int KeepHours { get; set; } = 12;
+    private static double DetectSystemRamGiB()
+    {
+        try
+        {
+            long bytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            return bytes > 0 ? bytes / (double)(1L << 30) : 16.0;
+        }
+        catch
+        {
+            return 16.0;
+        }
+    }
+
+    /// <summary>Niveles guardados por lado; en equipos de 64 GB+ sube a 250 niveles por lado (500 en total).</summary>
+    public static int LevelsPerSide { get; set; } = DetectedRamGiB >= 48 ? 250 : DetectedRamGiB >= 24 ? 150 : 100;
+    public static int SampleSeconds { get; set; } = DetectedRamGiB >= 48 ? 2 : 3;
+
+    /// <summary>Horas que se mantienen en memoria (72 h = 3 días en equipos de 64 GB+).</summary>
+    public static int KeepHours { get; set; } = DetectedRamGiB >= 48 ? 72 : DetectedRamGiB >= 24 ? 24 : 12;
 
     /// <summary>
-    /// Minutos recientes que se conservan a resolución completa (SampleSeconds); las fotos más antiguas se compactan
-    /// automáticamente en bloques de <see cref="OverviewBucketSeconds"/> segundos conservando los picos de liquidez.
+    /// Minutos recientes que se conservan a resolución completa (SampleSeconds); en equipos de 64 GB+ se conservan
+    /// 1440 minutos (24 horas completas) en alta resolución antes de compactar en bloques de <see cref="OverviewBucketSeconds"/> s.
     /// </summary>
-    public static int HighResMinutes { get; set; } = 180;
+    public static int HighResMinutes { get; set; } = DetectedRamGiB >= 48 ? 1440 : DetectedRamGiB >= 24 ? 360 : 180;
 
     /// <summary>Intervalo en segundos de cada bloque compactado de vista general (overview).</summary>
-    public static int OverviewBucketSeconds { get; set; } = 30;
+    public static int OverviewBucketSeconds { get; set; } = DetectedRamGiB >= 48 ? 15 : 30;
 
-    /// <summary>Presupuesto máximo de memoria RAM por instrumento para fotos del libro (por defecto 64 MiB).</summary>
-    public static long MaxMemoryBytes { get; set; } = 64L * 1024 * 1024;
+    /// <summary>Presupuesto máximo de memoria RAM por instrumento para fotos del libro (1 GiB por instrumento en equipos de 64 GB+).</summary>
+    public static long MaxMemoryBytes { get; set; } = DetectedRamGiB >= 48
+        ? 1024L * 1024 * 1024
+        : DetectedRamGiB >= 24
+            ? 256L * 1024 * 1024
+            : 64L * 1024 * 1024;
 
     private readonly List<DepthSample> _samples = new();
     private readonly object _lock = new();

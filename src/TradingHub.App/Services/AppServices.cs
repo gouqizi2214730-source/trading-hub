@@ -205,7 +205,7 @@ public sealed class AppSettings
     /// Horas hacia atrás con operaciones reales (footprint completo) al cargar la historia de un gráfico; lo anterior va
     /// en velas. Los días cerrados de Binance y Bybit salen de sus archivos públicos (rápido).
     /// </summary>
-    public double TickHistoryHours { get; set; } = 72;
+    public double TickHistoryHours { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 168 : 72;
 
     /// <summary>Sin compras / ventas del exchange, el delta de las velas de historia se estima por la forma de la vela.</summary>
     public bool EstimateDeltaFromShape { get; set; } = true;
@@ -217,7 +217,7 @@ public sealed class AppSettings
     public bool RecordLiquidity { get; set; } = true;
 
     /// <summary>Horas de libro que se mantienen en memoria para el mapa de calor.</summary>
-    public int LiquidityHours { get; set; } = 12;
+    public int LiquidityHours { get; set; } = TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 72 : 12;
 
     // velas automáticas: historia en velas bajada y al día en segundo plano (ver KlineKeeper)
     public bool KlineKeepEnabled { get; set; }
@@ -502,7 +502,7 @@ public sealed class AppServices
         Connections.ApplyExternalData();
         Connections.Changed += Connections.ApplyExternalData;
         TradingHub.Data.LiquidityHistory.Enabled = Settings.RecordLiquidity;
-        TradingHub.Data.LiquidityHistory.KeepHours = Math.Clamp(Settings.LiquidityHours, 1, 72);
+        TradingHub.Data.LiquidityHistory.KeepHours = Math.Clamp(Math.Max(Settings.LiquidityHours, TradingHub.Data.LiquidityHistory.DetectedRamGiB >= 48 ? 72 : 12), 1, 168);
         TradingHub.Compute.GpuCompute.Mode = Settings.GpuMode == "off" ? "off" : "auto";
         // resultados ya calculados de los indicadores (junto a los datos de mercado: sobreviven a actualizaciones)
         TradingHub.Indicators.ResultCache.Root = Path.Combine(DataLocation.Root, "IndicatorCache");

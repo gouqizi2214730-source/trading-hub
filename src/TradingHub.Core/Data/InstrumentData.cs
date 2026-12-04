@@ -269,7 +269,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
     public static TimeSpan MaxFetchWindow { get; set; } = TimeSpan.FromDays(30);
 
     /// <summary>Máximo de operaciones reales que se leen de disco por carga (lo que no entra se completa con velas).</summary>
-    public static long MaxDiskTrades { get; set; } = MemoryBudget(0.08, 30_000_000, 200_000_000);
+    public static long MaxDiskTrades { get; set; } = MemoryBudget(0.18, 40_000_000, 350_000_000);
 
     /// <summary>Desde cuándo hay ticks reales (antes, la historia viene de velas del exchange).</summary>
     public DateTime RealTicksFrom { get; private set; } = DateTime.MaxValue;
@@ -518,7 +518,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
     /// Tope de operaciones resumidas en memoria (de lo más nuevo a lo más viejo): ~25 % de la memoria a ~100 bytes por
     /// operación mientras se carga (64 GB → ~170 millones), entre 20 y 400 millones.
     /// </summary>
-    public static long MaxCompactTrades { get; set; } = MemoryBudget(0.20, 20_000_000, 400_000_000);
+    public static long MaxCompactTrades { get; set; } = MemoryBudget(0.35, 30_000_000, 600_000_000);
 
     /// <summary>Operaciones que entran en una parte de la memoria de la computadora.</summary>
     public static long MemoryBudget(double share, long min, long max)
