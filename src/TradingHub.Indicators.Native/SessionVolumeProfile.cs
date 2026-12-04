@@ -40,8 +40,10 @@ public class SessionVolumeProfile : Indicator
         public int StartBar;
         public int EndBar;
         public int CommittedEnd = -1;
-        public readonly Dictionary<decimal, (decimal Bid, decimal Ask)> Committed = new();
-        public SortedDictionary<decimal, (decimal Bid, decimal Ask)> Levels = new();
+        // Indexado por tick entero (long) para evitar hash decimal y árboles SortedDictionary intermedios
+        public readonly Dictionary<long, (decimal Bid, decimal Ask)> Committed = new(512);
+        public long MinTick = long.MaxValue;
+        public long MaxTick = long.MinValue;
 
         // las filas que se dibujan: los niveles juntados de a RowSize (precio = el de abajo de cada fila)
         public SortedDictionary<decimal, (decimal Bid, decimal Ask)> Rows = new();
@@ -164,13 +166,10 @@ public class SessionVolumeProfile : Indicator
         while (p.CommittedEnd < bar - 1)
         {
             p.CommittedEnd++;
-            AddTo(p.Committed, p.CommittedEnd);
+            AddTo(p.Committed, p.CommittedEnd, ref p.MinTick, ref p.MaxTick);
         }
 
-        var levels = new Dictionary<decimal, (decimal Bid, decimal Ask)>(p.Committed);
-        AddTo(levels, bar);
-        p.Levels = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>(levels);
-        Finish(p);
+        Finish(p, liveBar: bar);
     }
 
     /// <summary>Clave de lo que cambia el resultado de una sesión: el instrumento, los ajustes y sus velas.</summary>
@@ -209,13 +208,11 @@ public class SessionVolumeProfile : Indicator
         while (p.CommittedEnd < p.EndBar)
         {
             p.CommittedEnd++;
-            AddTo(p.Committed, p.CommittedEnd);
+            AddTo(p.Committed, p.CommittedEnd, ref p.MinTick, ref p.MaxTick);
         }
 
-        p.Levels = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>(p.Committed);
-        Finish(p);
+        Finish(p, liveBar: -1);
         p.Committed.Clear(); // ya no hace falta: libera memoria
-        p.Levels = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>();
         p.Final = true;
         if (DoneCache.Count > MaxCached) DoneCache.Clear();
         var done = new Done(key, p.Rows, p.RowSize, p.Poc, p.Vah, p.Val, p.MaxVolume, p.Total);
@@ -270,85 +267,114 @@ public class SessionVolumeProfile : Indicator
         ResultCache.Put(DiskBucket, d.Fingerprint, ms.ToArray());
     }
 
-    private void AddTo(Dictionary<decimal, (decimal Bid, decimal Ask)> dict, int bar)
+    private decimal UnitTick => Tick > 0 ? Tick : 0.00000001m;
+
+    private void AddTo(Dictionary<long, (decimal Bid, decimal Ask)> dict, int bar, ref long minTick, ref long maxTick)
     {
-        // al tick, no en las filas del gráfico: el perfil da lo mismo en cualquier período y con cualquier paso de precio
+        decimal unit = UnitTick;
         foreach (var lvl in GetTickLevels(bar))
         {
-            dict.TryGetValue(lvl.Price, out var v);
-            dict[lvl.Price] = (v.Bid + lvl.Bid, v.Ask + lvl.Ask);
+            long k = (long)Math.Round(lvl.Price / unit);
+            if (k < minTick) minTick = k;
+            if (k > maxTick) maxTick = k;
+            dict.TryGetValue(k, out var v);
+            dict[k] = (v.Bid + lvl.Bid, v.Ask + lvl.Ask);
         }
     }
 
     private decimal Tick => InstrumentInfo is { TickSize: > 0 } i ? i.TickSize : 0;
 
     /// <summary>El alto de cada fila del perfil en precio (múltiplo del tick).</summary>
-    private decimal RowSizeFor(Profile p)
+    private decimal RowSizeFor(long minTick, long maxTick)
     {
         decimal tick = Tick;
-        if (tick <= 0 || p.Levels.Count == 0) return tick;
+        if (tick <= 0 || minTick > maxTick) return tick;
         if (_rowSizing == RowSizing.Ticks) return tick * _ticksPerRow;
-        decimal range = p.Levels.Keys.Last() - p.Levels.Keys.First() + tick;
-        long ticks = (long)Math.Ceiling(range / tick / _rowCount);
+        long spanTicks = maxTick - minTick + 1;
+        long ticks = (long)Math.Ceiling((double)spanTicks / _rowCount);
         return tick * Math.Max(1, ticks);
     }
 
-    private void Group(Profile p)
+    private void Finish(Profile p, int liveBar)
     {
-        p.RowSize = RowSizeFor(p);
-        if (p.RowSize <= 0 || p.RowSize == Tick)
+        decimal unit = UnitTick;
+        long minT = p.MinTick, maxT = p.MaxTick;
+        List<(long TickIdx, decimal Bid, decimal Ask)>? liveLevels = null;
+        if (liveBar >= 0)
         {
-            p.Rows = p.Levels;
-            return;
+            liveLevels = new List<(long, decimal, decimal)>();
+            foreach (var lvl in GetTickLevels(liveBar))
+            {
+                long k = (long)Math.Round(lvl.Price / unit);
+                if (k < minT) minT = k;
+                if (k > maxT) maxT = k;
+                liveLevels.Add((k, lvl.Bid, lvl.Ask));
+            }
         }
 
+        p.RowSize = RowSizeFor(minT, maxT);
+        decimal rowStep = p.RowSize > 0 ? p.RowSize : unit;
         var rows = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>();
-        foreach (var (price, v) in p.Levels)
+
+        foreach (var (k, v) in p.Committed)
         {
-            decimal key = Math.Floor(price / p.RowSize) * p.RowSize;
+            decimal price = k * unit;
+            decimal key = p.RowSize > 0 && p.RowSize != Tick ? Math.Floor(price / rowStep) * rowStep : price;
             rows.TryGetValue(key, out var r);
             rows[key] = (r.Bid + v.Bid, r.Ask + v.Ask);
         }
 
-        p.Rows = rows;
-    }
+        if (liveLevels != null)
+        {
+            foreach (var (k, b, a) in liveLevels)
+            {
+                decimal price = k * unit;
+                decimal key = p.RowSize > 0 && p.RowSize != Tick ? Math.Floor(price / rowStep) * rowStep : price;
+                rows.TryGetValue(key, out var r);
+                rows[key] = (r.Bid + b, r.Ask + a);
+            }
+        }
 
-    private void Finish(Profile p)
-    {
-        Group(p);
+        p.Rows = rows;
         p.MaxVolume = 0;
         p.Total = 0;
-        foreach (var (price, v) in p.Rows)
+        int n = rows.Count;
+        if (n == 0) return;
+
+        // Expansión O(N) del área de valor sobre arreglos planos contiguos (sin búsquedas O(log N) en árbol)
+        var prices = new decimal[n];
+        var vols = new decimal[n];
+        int idx = 0, pocIdx = 0;
+        foreach (var (price, v) in rows)
         {
-            var vol = v.Bid + v.Ask;
+            decimal vol = v.Bid + v.Ask;
+            prices[idx] = price;
+            vols[idx] = vol;
             p.Total += vol;
             if (vol > p.MaxVolume)
             {
                 p.MaxVolume = vol;
                 p.Poc = price;
+                pocIdx = idx;
             }
+
+            idx++;
         }
 
-        // área de valor expandiendo desde el POC
-        var prices = p.Rows.Keys.ToList();
-        if (prices.Count == 0) return;
-        int pocIdx = prices.IndexOf(p.Poc);
         int up = pocIdx, dn = pocIdx;
-        decimal acc = Vol(p, prices[pocIdx]);
+        decimal acc = vols[pocIdx];
         decimal target = p.Total * _valueArea / 100m;
-        while (acc < target && (up < prices.Count - 1 || dn > 0))
+        while (acc < target && (up < n - 1 || dn > 0))
         {
-            decimal vu = up < prices.Count - 1 ? Vol(p, prices[up + 1]) : -1;
-            decimal vd = dn > 0 ? Vol(p, prices[dn - 1]) : -1;
-            if (vu >= vd) acc += Vol(p, prices[++up]);
-            else acc += Vol(p, prices[--dn]);
+            decimal vu = up < n - 1 ? vols[up + 1] : -1;
+            decimal vd = dn > 0 ? vols[dn - 1] : -1;
+            if (vu >= vd) acc += vols[++up];
+            else acc += vols[--dn];
         }
 
         p.Vah = prices[up];
         p.Val = prices[dn];
     }
-
-    private static decimal Vol(Profile p, decimal price) => p.Rows.TryGetValue(price, out var v) ? v.Bid + v.Ask : 0;
 
     /// <summary>Lo que dibuja, para las alertas: el POC (hasta que lo tocan, si se extiende), VAH y VAL de las últimas sesiones.</summary>
     public override IEnumerable<IndicatorLevel> GetAlertLevels()

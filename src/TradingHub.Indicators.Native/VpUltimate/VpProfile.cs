@@ -82,14 +82,17 @@ public class VpProfile : VpIndicator
     private sealed class Acc
     {
         public int Start = -1, End = -1;
-        public readonly Dictionary<decimal, (double All, double Buy)> Levels = new();
+        // Indexado por tick entero (long) en lugar de decimal de 16 bytes para eliminar el costo de hash decimal y reducir presión de GC
+        public readonly Dictionary<long, (double All, double Buy)> Levels = new(512);
+        public decimal StepUnit = 0.01m;
         public decimal Lo = decimal.MaxValue, Hi = decimal.MinValue;
 
-        public void Clear(int start)
+        public void Clear(int start, decimal stepUnit = 0.01m)
         {
             Start = start;
             End = start - 1;
             Levels.Clear();
+            StepUnit = stepUnit > 0 ? stepUnit : 0.00000001m;
             Lo = decimal.MaxValue;
             Hi = decimal.MinValue;
         }
@@ -529,14 +532,16 @@ public class VpProfile : VpIndicator
         }
 
         if (_excludeAuction && Vp.IsAuction(c.Time)) return;
+        decimal unit = acc.StepUnit;
         foreach (var l in GetTickLevels(bar))
         {
             if (l.Volume <= 0) continue;
             double v = (double)Math.Min(l.Volume, cap);
             if (_volumeMode == VpVolumeMode.Log) v = Math.Log(1 + v);
             double buyShare = l.Bid + l.Ask > 0 ? (double)(l.Ask / (l.Bid + l.Ask)) : 0.5;
-            acc.Levels.TryGetValue(l.Price, out var cur);
-            acc.Levels[l.Price] = (cur.All + v, cur.Buy + v * buyShare);
+            long tickIdx = (long)Math.Round(l.Price / unit);
+            acc.Levels.TryGetValue(tickIdx, out var cur);
+            acc.Levels[tickIdx] = (cur.All + v, cur.Buy + v * buyShare);
         }
     }
 
@@ -544,7 +549,8 @@ public class VpProfile : VpIndicator
     private Result? BuildDeveloping(int s, int e)
     {
         if (_volumeMode == VpVolumeMode.Cap) return Build(s, e, false);
-        if (_acc.Start != s || _acc.End > e) _acc.Clear(s);
+        decimal unit = Tick > 0 ? Tick : 0.00000001m;
+        if (_acc.Start != s || _acc.End > e || _acc.StepUnit != unit) _acc.Clear(s, unit);
         while (_acc.End < e) AddBar(_acc, ++_acc.End, decimal.MaxValue);
         return FromLevels(s, e, _acc);
     }
@@ -562,11 +568,12 @@ public class VpProfile : VpIndicator
         }
 
         Result? r;
-        if (final && _volumeMode != VpVolumeMode.Cap && _acc.Start == s && _acc.End == e) r = FromLevels(s, e, _acc); // ya sumado
+        decimal unit = Tick > 0 ? Tick : 0.00000001m;
+        if (final && _volumeMode != VpVolumeMode.Cap && _acc.Start == s && _acc.End == e && _acc.StepUnit == unit) r = FromLevels(s, e, _acc); // ya sumado
         else
         {
             var acc = new Acc();
-            acc.Clear(s);
+            acc.Clear(s, unit);
             decimal cap = CapFor(s, e);
             for (int b = s; b <= e; b++) AddBar(acc, b, cap);
             r = FromLevels(s, e, acc);
@@ -583,6 +590,7 @@ public class VpProfile : VpIndicator
         decimal yMin = lo, yMax = hi, step;
         int rows;
         decimal tick = Tick;
+        decimal unit = acc.StepUnit;
         if (_rowSizing == RowSizing.Ticks && tick > 0)
         {
             step = tick * _ticksPerRow;
@@ -599,8 +607,9 @@ public class VpProfile : VpIndicator
 
         var all = new double[rows + 1];
         var buy = new double[rows + 1];
-        foreach (var (price, (a, b)) in acc.Levels)
+        foreach (var (tickIdx, (a, b)) in acc.Levels)
         {
+            decimal price = tickIdx * unit;
             int i = (int)Math.Clamp(Math.Floor((price - yMin) / step), 0, rows);
             all[i] += a;
             buy[i] += b;

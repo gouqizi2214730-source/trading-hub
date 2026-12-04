@@ -41,6 +41,9 @@ public sealed class DepthSample
     public long BidPrice(int i) => BestBid - BidOffsets[i];
     public long AskPrice(int i) => BestAsk + AskOffsets[i];
 
+    /// <summary>Bytes aproximados que ocupa esta muestra en memoria RAM.</summary>
+    public long EstimatedBytes => 64L + (BidOffsets.Length + AskOffsets.Length) * 8L;
+
     /// <summary>Liquidez total de cada lado hasta <paramref name="withinTicks"/> ticks del mejor precio.</summary>
     public (double Bid, double Ask) Within(int withinTicks)
     {
@@ -54,9 +57,8 @@ public sealed class DepthSample
 }
 
 /// <summary>
-/// Historia del libro de órdenes de un instrumento: una foto cada pocos segundos mientras el gráfico está abierto, en
-/// memoria (las últimas horas) y en disco (un archivo por día), para el mapa de calor de liquidez y los indicadores
-/// de delta del libro. Las fotos están en orden de tiempo.
+/// Historia del libro de órdenes de un instrumento: arquitectura de dos niveles (alta resolución reciente +
+/// compactación en bloques de resumen para historia más antigua) y presupuesto máximo de memoria (MaxMemoryBytes).
 /// </summary>
 public sealed class LiquidityHistory
 {
@@ -72,10 +74,23 @@ public sealed class LiquidityHistory
     /// <summary>Horas que se mantienen en memoria.</summary>
     public static int KeepHours { get; set; } = 12;
 
+    /// <summary>
+    /// Minutos recientes que se conservan a resolución completa (SampleSeconds); las fotos más antiguas se compactan
+    /// automáticamente en bloques de <see cref="OverviewBucketSeconds"/> segundos conservando los picos de liquidez.
+    /// </summary>
+    public static int HighResMinutes { get; set; } = 180;
+
+    /// <summary>Intervalo en segundos de cada bloque compactado de vista general (overview).</summary>
+    public static int OverviewBucketSeconds { get; set; } = 30;
+
+    /// <summary>Presupuesto máximo de memoria RAM por instrumento para fotos del libro (por defecto 64 MiB).</summary>
+    public static long MaxMemoryBytes { get; set; } = 64L * 1024 * 1024;
+
     private readonly List<DepthSample> _samples = new();
     private readonly object _lock = new();
     private readonly Instrument _instrument;
     private DateTime _lastSample = DateTime.MinValue;
+    private DateTime _lastCompaction = DateTime.MinValue;
     private DateTime _fileDay = DateTime.MinValue;
     private FileStream? _file;
     private BinaryWriter? _writer;
@@ -91,6 +106,20 @@ public sealed class LiquidityHistory
         get
         {
             lock (_lock) return _samples.Count;
+        }
+    }
+
+    /// <summary>Memoria estimada actual en bytes ocupada por las muestras del libro.</summary>
+    public long EstimatedMemoryBytes
+    {
+        get
+        {
+            lock (_lock)
+            {
+                long total = 0;
+                for (int i = 0; i < _samples.Count; i++) total += _samples[i].EstimatedBytes;
+                return total;
+            }
         }
     }
 
@@ -163,18 +192,145 @@ public sealed class LiquidityHistory
         if (persist && Root != null) Write(s);
     }
 
+    /// <summary>
+    /// Compacta un grupo de muestras contiguas en una sola muestra de resumen (overview) conservando el pico de liquidez
+    /// en cada nivel de precio relativo al último BestBid / BestAsk del grupo.
+    /// </summary>
+    public static DepthSample CoalesceOverview(IReadOnlyList<DepthSample> group)
+    {
+        if (group.Count == 1) return group[0];
+        var last = group[^1];
+        int bucket = 1;
+        for (int i = 0; i < group.Count; i++)
+            if (group[i].Bucket > bucket) bucket = group[i].Bucket;
+
+        int levels = Math.Max(1, LevelsPerSide);
+        Span<float> bidBins = levels <= 512 ? stackalloc float[levels] : new float[levels];
+        Span<float> askBins = levels <= 512 ? stackalloc float[levels] : new float[levels];
+        bidBins.Clear();
+        askBins.Clear();
+
+        long refBid = last.BestBid;
+        long refAsk = last.BestAsk;
+
+        for (int sIdx = 0; sIdx < group.Count; sIdx++)
+        {
+            var s = group[sIdx];
+            for (int i = 0; i < s.BidOffsets.Length; i++)
+            {
+                long px = s.BidPrice(i);
+                int k = (int)((refBid - px) / bucket);
+                if ((uint)k < (uint)levels && s.BidSizes[i] > bidBins[k])
+                    bidBins[k] = s.BidSizes[i];
+            }
+
+            for (int i = 0; i < s.AskOffsets.Length; i++)
+            {
+                long px = s.AskPrice(i);
+                int k = (int)((px - refAsk) / bucket);
+                if ((uint)k < (uint)levels && s.AskSizes[i] > askBins[k])
+                    askBins[k] = s.AskSizes[i];
+            }
+        }
+
+        int nb = 0, na = 0;
+        for (int k = 0; k < levels; k++)
+        {
+            if (bidBins[k] > 0) nb++;
+            if (askBins[k] > 0) na++;
+        }
+
+        var bo = new int[nb];
+        var bs = new float[nb];
+        int jb = 0;
+        for (int k = 0; k < levels; k++)
+        {
+            if (bidBins[k] <= 0) continue;
+            bo[jb] = k * bucket;
+            bs[jb++] = bidBins[k];
+        }
+
+        var ao = new int[na];
+        var asz = new float[na];
+        int ja = 0;
+        for (int k = 0; k < levels; k++)
+        {
+            if (askBins[k] <= 0) continue;
+            ao[ja] = k * bucket;
+            asz[ja++] = askBins[k];
+        }
+
+        return new DepthSample(last.Time, refBid, refAsk, bo, bs, ao, asz, bucket);
+    }
+
     private void Trim()
     {
         if (_samples.Count == 0) return;
-        // relativo a la foto más nueva (en un replay el reloj no es el de ahora)
-        var limit = _samples[^1].Time.AddHours(-Math.Max(1, KeepHours));
+        var newest = _samples[^1].Time;
+        var limit = newest.AddHours(-Math.Max(1, KeepHours));
         int n = 0;
         while (n < _samples.Count && _samples[n].Time < limit) n++;
         if (n > 0) _samples.RemoveRange(0, n);
+
+        // Compactación de dos niveles (Overview): las muestras anteriores a HighResMinutes se agrupan por OverviewBucketSeconds
+        int bucketSec = Math.Max(1, OverviewBucketSeconds);
+        if (HighResMinutes > 0 && bucketSec > SampleSeconds && (newest - _lastCompaction).TotalSeconds >= bucketSec)
+        {
+            var highResCutoff = newest.AddMinutes(-HighResMinutes);
+            int cutoffIdx = IndexAtOrAfter(highResCutoff);
+            if (cutoffIdx > 32)
+            {
+                long bucketTicks = TimeSpan.FromSeconds(bucketSec).Ticks;
+                var compacted = new List<DepthSample>(_samples.Count);
+                var group = new List<DepthSample>(16);
+                long curBucket = -1;
+                for (int i = 0; i < cutoffIdx; i++)
+                {
+                    var s = _samples[i];
+                    long b = s.Time.Ticks / bucketTicks;
+                    if (group.Count > 0 && b != curBucket)
+                    {
+                        compacted.Add(CoalesceOverview(group));
+                        group.Clear();
+                    }
+
+                    curBucket = b;
+                    group.Add(s);
+                }
+
+                if (group.Count > 0) compacted.Add(CoalesceOverview(group));
+                if (compacted.Count < cutoffIdx)
+                {
+                    for (int i = cutoffIdx; i < _samples.Count; i++) compacted.Add(_samples[i]);
+                    _samples.Clear();
+                    _samples.AddRange(compacted);
+                }
+            }
+
+            _lastCompaction = newest;
+        }
+
+        // Control de presupuesto de memoria (MaxMemoryBytes)
+        long maxBytes = MaxMemoryBytes;
+        if (maxBytes > 0 && _samples.Count > 1)
+        {
+            long totalBytes = 0;
+            int keepFrom = _samples.Count;
+            for (int i = _samples.Count - 1; i >= 0; i--)
+            {
+                long b = _samples[i].EstimatedBytes;
+                if (totalBytes + b > maxBytes && keepFrom < _samples.Count) break;
+                totalBytes += b;
+                keepFrom = i;
+            }
+
+            if (keepFrom > 0) _samples.RemoveRange(0, keepFrom);
+        }
     }
 
     public static DepthSample Make(DepthSnapshot snap, DateTime time, int levels)
     {
+        levels = Math.Max(1, levels);
         long bestBid = snap.Bids[0].PriceTicks, bestAsk = snap.Asks[0].PriceTicks;
         // cuántos ticks abarca el libro: si no entra en «levels» niveles al tick, cada nivel resume un tramo
         long spanBid = bestBid - snap.Bids[^1].PriceTicks, spanAsk = snap.Asks[^1].PriceTicks - bestAsk;
@@ -201,41 +357,51 @@ public sealed class LiquidityHistory
             return new DepthSample(time, bestBid, bestAsk, bo1, bs1, ao1, as1, 1);
         }
 
-        // resumen por tramos de «bucket» ticks (se suman los tamaños), hasta «levels» tramos por lado
-        var bids = new SortedDictionary<int, float>();
+        // Acumulación O(1) en arreglo contiguo (stackalloc) sin SortedDictionary ni nodos en el heap
+        Span<float> bids = levels <= 512 ? stackalloc float[levels] : new float[levels];
+        Span<float> asks = levels <= 512 ? stackalloc float[levels] : new float[levels];
+        bids.Clear();
+        asks.Clear();
+
         foreach (var l in snap.Bids)
         {
             int k = (int)Math.Clamp((bestBid - l.PriceTicks) / bucket, 0, int.MaxValue);
             if (k >= levels) break;
-            bids.TryGetValue(k, out var v);
-            bids[k] = v + (float)l.Size;
+            bids[k] += (float)l.Size;
         }
 
-        var asks = new SortedDictionary<int, float>();
         foreach (var l in snap.Asks)
         {
             int k = (int)Math.Clamp((l.PriceTicks - bestAsk) / bucket, 0, int.MaxValue);
             if (k >= levels) break;
-            asks.TryGetValue(k, out var v);
-            asks[k] = v + (float)l.Size;
+            asks[k] += (float)l.Size;
         }
 
-        var bo = new int[bids.Count];
-        var bs = new float[bids.Count];
+        int nbCount = 0, naCount = 0;
+        for (int k = 0; k < levels; k++)
+        {
+            if (bids[k] > 0) nbCount++;
+            if (asks[k] > 0) naCount++;
+        }
+
+        var bo = new int[nbCount];
+        var bs = new float[nbCount];
         int j = 0;
-        foreach (var (k, v) in bids)
+        for (int k = 0; k < levels; k++)
         {
+            if (bids[k] <= 0) continue;
             bo[j] = k * bucket;
-            bs[j++] = v;
+            bs[j++] = bids[k];
         }
 
-        var ao = new int[asks.Count];
-        var asz = new float[asks.Count];
+        var ao = new int[naCount];
+        var asz = new float[naCount];
         j = 0;
-        foreach (var (k, v) in asks)
+        for (int k = 0; k < levels; k++)
         {
+            if (asks[k] <= 0) continue;
             ao[j] = k * bucket;
-            asz[j++] = v;
+            asz[j++] = asks[k];
         }
 
         return new DepthSample(time, bestBid, bestAsk, bo, bs, ao, asz, bucket);

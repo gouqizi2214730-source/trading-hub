@@ -167,4 +167,64 @@ public class LiquidityTests
             LiquidityHistory.Root = oldRoot;
         }
     }
+
+    [Fact]
+    public void SkSlShaderCompilesAndLutMatchesColorRamp()
+    {
+        var effect = LiquidityHeatmapRenderer.TryGetSkSlEffect();
+        Assert.NotNull(effect);
+        var c0 = LiquidityHeatmapRenderer.ColorFor(0f, 200);
+        var cMid = LiquidityHeatmapRenderer.ColorFor(0.65f, 200);
+        var cMax = LiquidityHeatmapRenderer.ColorFor(1f, 255);
+        Assert.Equal(20, c0.Red);
+        Assert.Equal(110, c0.Blue);
+        Assert.True(cMid.Green > 220 && cMid.Blue > 220);
+        Assert.Equal(255, cMax.Red);
+        Assert.Equal(255, cMax.Green);
+        Assert.Equal(255, cMax.Blue);
+    }
+
+    [Fact]
+    public void TwoTierOverviewCompactionAndMemoryBudgetEvictionWork()
+    {
+        var inst = new Instrument { Symbol = "ETHUSDT", FeedId = "test", TickSize = 0.01m };
+        var oldRoot = LiquidityHistory.Root;
+        int oldHighRes = LiquidityHistory.HighResMinutes;
+        int oldOverviewSec = LiquidityHistory.OverviewBucketSeconds;
+        long oldMaxMem = LiquidityHistory.MaxMemoryBytes;
+        int oldSampleSec = LiquidityHistory.SampleSeconds;
+        try
+        {
+            LiquidityHistory.Root = null;
+            LiquidityHistory.SampleSeconds = 2;
+            LiquidityHistory.HighResMinutes = 5;
+            LiquidityHistory.OverviewBucketSeconds = 20;
+            LiquidityHistory.MaxMemoryBytes = 64 * 1024 * 1024;
+
+            var liq = new LiquidityHistory(inst);
+            var t0 = DateTime.UtcNow.AddMinutes(-15);
+            // 15 minutes at 2s = 450 raw samples; first 10 minutes (>5m old) compact into 20s overview buckets (~30 samples) + last 5m high-res (150 samples)
+            for (int i = 0; i < 450; i++)
+            {
+                liq.Sample(Book(t0.AddSeconds(i * 2), 300000 + (i % 10), 5m, 6m, levels: 150), persist: false);
+            }
+
+            Assert.True(liq.Count < 250, $"Compacted count should be < 250, got {liq.Count}");
+            Assert.True(liq.Count > 150, $"Compacted count should retain high-res window, got {liq.Count}");
+
+            // Now enforce a tight memory budget (e.g. 20 KB) and add one more sample
+            LiquidityHistory.MaxMemoryBytes = 20 * 1024;
+            liq.Sample(Book(t0.AddSeconds(451 * 2), 300000, 5m, 6m, levels: 150), persist: false);
+            Assert.True(liq.EstimatedMemoryBytes <= LiquidityHistory.MaxMemoryBytes,
+                $"EstimatedMemoryBytes {liq.EstimatedMemoryBytes} exceeded budget {LiquidityHistory.MaxMemoryBytes}");
+        }
+        finally
+        {
+            LiquidityHistory.Root = oldRoot;
+            LiquidityHistory.HighResMinutes = oldHighRes;
+            LiquidityHistory.OverviewBucketSeconds = oldOverviewSec;
+            LiquidityHistory.MaxMemoryBytes = oldMaxMem;
+            LiquidityHistory.SampleSeconds = oldSampleSec;
+        }
+    }
 }
