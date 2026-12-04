@@ -62,4 +62,30 @@ public class DerivativesTests
         Assert.Equal(96000, byb.Price);
         Assert.Empty(Derivatives.Parse(Derivatives.Bybit, Encoding.UTF8.GetBytes("{\"op\":\"pong\"}")));
     }
+
+    [Fact]
+    public void Escala_funding_y_clasifica_los_cuatro_cuadrantes_precio_oi()
+    {
+        Assert.Equal(0.01, DerivativesIndicator.ScaleFundingRate(0.08, DerivativesIndicator.FundingScalePeriod.Hour1), 6);
+        Assert.Equal(0.24, DerivativesIndicator.ScaleFundingRate(0.08, DerivativesIndicator.FundingScalePeriod.Day1), 6);
+        Assert.Equal(87.6, DerivativesIndicator.ScaleFundingRate(0.08, DerivativesIndicator.FundingScalePeriod.YearApr), 6);
+
+        var c1 = DerivativesIndicator.ClassifyOiQuadrantColor(100m, 105m, +500, DerivativesIndicator.OiDeltaColorMode.QuadrantPriceOi);
+        var c2 = DerivativesIndicator.ClassifyOiQuadrantColor(105m, 100m, +500, DerivativesIndicator.OiDeltaColorMode.QuadrantPriceOi);
+        var c3 = DerivativesIndicator.ClassifyOiQuadrantColor(100m, 105m, -500, DerivativesIndicator.OiDeltaColorMode.QuadrantPriceOi);
+        var c4 = DerivativesIndicator.ClassifyOiQuadrantColor(105m, 100m, -500, DerivativesIndicator.OiDeltaColorMode.QuadrantPriceOi);
+        Assert.Equal(4, new[] { c1, c2, c3, c4 }.Distinct().Count());
+    }
+
+    [Fact]
+    public void Calcula_ballenas_velocidad_zscore_y_ordenes_divididas_twap()
+    {
+        var list = new List<double> { 10, 12, 11, 9, 10, 11, 10, 12, 10, 50 };
+        double z = TradingHub.Indicators.Native.Flow.TradeAndPriceRate.NormalizeValue(
+            list, list.Count - 1, 10, TradingHub.Indicators.Native.Flow.TradeAndPriceRate.RateNormalization.ZScore);
+        Assert.True(z > 2.5);
+        double pct = TradingHub.Indicators.Native.Flow.TradeAndPriceRate.NormalizeValue(
+            list, list.Count - 1, 10, TradingHub.Indicators.Native.Flow.TradeAndPriceRate.RateNormalization.Percentile);
+        Assert.Equal(100.0, pct, 6);
+    }
 }

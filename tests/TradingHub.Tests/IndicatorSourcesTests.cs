@@ -23,6 +23,9 @@ public class IndicatorSourcesTests
     [InlineData(typeof(VpKeyLevels))]
     [InlineData(typeof(Cvd))]
     [InlineData(typeof(SessionVolumeProfile))]
+    [InlineData(typeof(TradingHub.Indicators.Native.Flow.WhaleMicroFlow))]
+    [InlineData(typeof(TradingHub.Indicators.Native.Flow.TradeAndPriceRate))]
+    [InlineData(typeof(TradingHub.Indicators.Native.Flow.OrderSplitDetector))]
     public void La_copia_propia_compila(Type t)
     {
         var dir = Path.Combine(Path.GetTempPath(), "th-fork-" + Guid.NewGuid().ToString("N")[..8]);
@@ -48,6 +51,9 @@ public class IndicatorSourcesTests
     [InlineData(typeof(MovingAverage))]
     [InlineData(typeof(Cvd))]
     [InlineData(typeof(VwapSuite))]
+    [InlineData(typeof(TradingHub.Indicators.Native.Flow.WhaleMicroFlow))]
+    [InlineData(typeof(TradingHub.Indicators.Native.Flow.TradeAndPriceRate))]
+    [InlineData(typeof(TradingHub.Indicators.Native.Flow.OrderSplitDetector))]
     public void Editar_directo_compila_y_reemplaza_al_original(Type t)
     {
         var dir = Path.Combine(Path.GetTempPath(), "th-edit-" + Guid.NewGuid().ToString("N")[..8]);

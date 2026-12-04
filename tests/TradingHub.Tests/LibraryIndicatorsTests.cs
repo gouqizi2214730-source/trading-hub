@@ -18,6 +18,7 @@ public class LibraryIndicatorsTests
         typeof(TradingHub.Indicators.Native.Flow.CvdFlowDominance), typeof(TradingHub.Indicators.Native.Flow.CvdDivergence), typeof(TradingHub.Indicators.Native.Flow.DecisionBoard),
         typeof(TradingHub.Indicators.Native.Flow.BarAbsorption), typeof(TradingHub.Indicators.Native.Flow.VolumeDeltaPro), typeof(TradingHub.Indicators.Native.Flow.VolumeBubbles),
         typeof(TradingHub.Indicators.Native.Flow.FootprintAlerts), typeof(TradingHub.Indicators.Native.BigTrades), typeof(TradingHub.Indicators.Native.Flow.BarStatsStrip),
+        typeof(TradingHub.Indicators.Native.Flow.WhaleMicroFlow), typeof(TradingHub.Indicators.Native.Flow.TradeAndPriceRate), typeof(TradingHub.Indicators.Native.Flow.OrderSplitDetector),
         typeof(ValueAreaReversion), typeof(ProfileLevelAlerts), typeof(ProfileTails), typeof(VolumeProfileValueArea), typeof(VolumeHeatHours),
         typeof(SlidingVolumeProfile), typeof(CalendarAnchoredVwap), typeof(ExecutionBenchmarks),
         typeof(TradingHub.Indicators.Native.Flow.LiquidityImbalanceOscillator), typeof(TradingHub.Indicators.Native.Flow.OrderBookPressure),
