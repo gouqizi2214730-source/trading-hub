@@ -509,8 +509,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
             if (RecordingRoot != null)
             {
                 var logPath = Path.Combine(Path.GetDirectoryName(RecordingRoot) ?? RecordingRoot, "history.log");
-                File.AppendAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{Instrument.FeedId}:{Instrument.Symbol}] {HistoryError}
-");
+                File.AppendAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{Instrument.FeedId}:{Instrument.Symbol}] {HistoryError}" + Environment.NewLine);
             }
         }
         catch
