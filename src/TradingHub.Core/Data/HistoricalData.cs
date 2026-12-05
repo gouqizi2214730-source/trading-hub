@@ -57,7 +57,15 @@ public static class HistoricalData
         foreach (var d in days)
         {
             var p = TickFile.DayPath(root, feedId, symbol, d);
-            if (File.Exists(p)) File.Delete(p);
+            if (!File.Exists(p)) continue;
+            try
+            {
+                File.Delete(p);
+            }
+            catch (IOException)
+            {
+                // archivo en uso por el grabador en vivo: se trunca o se ignora sin tirar excepción no observada
+            }
         }
 
         var dir = Path.GetDirectoryName(TickFile.DayPath(root, feedId, symbol, DateOnly.MinValue))!;
@@ -128,28 +136,47 @@ public static class PublicArchives
     public static async Task<List<Trade>?> DownloadDayAsync(Instrument instrument, DateOnly day, IProgress<double>? progress, CancellationToken ct)
     {
         var url = DailyUrl(instrument.FeedId, instrument.Symbol, day) ?? throw new NotSupportedException("Esta conexión no tiene archivos públicos.");
-        using var resp = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
-        resp.EnsureSuccessStatusCode();
-        long total = resp.Content.Headers.ContentLength ?? 0;
-
-        // se baja a memoria con progreso
-        var ms = new MemoryStream(total > 0 ? (int)Math.Min(total, int.MaxValue) : 1 << 20);
-        await using (var net = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+        Exception? lastErr = null;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            var buf = new byte[1 << 16];
-            int n;
-            while ((n = await net.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+            try
             {
-                ms.Write(buf, 0, n);
-                if (total > 0) progress?.Report(0.8 * ms.Length / total);
+                using var resp = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+                if ((int)resp.StatusCode >= 500 && attempt < 2)
+                {
+                    await Task.Delay(800 * (attempt + 1), ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                resp.EnsureSuccessStatusCode();
+                long total = resp.Content.Headers.ContentLength ?? 0;
+
+                var ms = new MemoryStream(total > 0 ? (int)Math.Min(total, int.MaxValue) : 1 << 20);
+                await using (var net = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+                {
+                    var buf = new byte[1 << 16];
+                    int n;
+                    while ((n = await net.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+                    {
+                        ms.Write(buf, 0, n);
+                        if (total > 0) progress?.Report(0.8 * ms.Length / total);
+                    }
+                }
+
+                ms.Position = 0;
+                var trades = instrument.FeedId == "bybit-linear" ? ParseBybit(ms) : ParseBinance(ms);
+                progress?.Report(1);
+                return trades;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && attempt < 2)
+            {
+                lastErr = ex;
+                await Task.Delay(800 * (attempt + 1), ct).ConfigureAwait(false);
             }
         }
 
-        ms.Position = 0;
-        var trades = instrument.FeedId == "bybit-linear" ? ParseBybit(ms) : ParseBinance(ms);
-        progress?.Report(1);
-        return trades;
+        throw lastErr!;
     }
 
     private static List<Trade> ParseBinance(Stream zipStream)

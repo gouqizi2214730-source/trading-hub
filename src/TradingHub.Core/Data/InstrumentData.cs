@@ -454,9 +454,9 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
 
         if (real.Count > 0) RealTicksFrom = real[0].Time < RealTicksFrom ? real[0].Time : RealTicksFrom;
 
-        // feeds que solo dan lo último por la API (Bybit): lo que los ticks no cubrieron (hoy antes de abrir, o un día sin
-        // archivo publicado todavía) va en velas en vez de quedar vacío
-        if (klineSource != null && Feed.RecentTradesOnly && tickGaps.Count > 0)
+        // lo que los ticks no cubrieron (hoy antes de abrir, un día cuyo archivo zip todavía no se publicó en data.binance.vision,
+        // o un corte temporal del archivo público) se completa con velas de 1m en vez de dejar huecos o fallar
+        if (klineSource != null && tickGaps.Count > 0)
         {
             var missing = KlineHistory.Subtract(tickGaps.Select(g => (g.From, g.To)).ToList(), KlineHistory.Coverage(real))
                 .Where(m => m.To - m.From >= TimeSpan.FromMinutes(2)).ToList();
@@ -491,6 +491,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
 
         var synthetic = new List<Trade>(klines.Count * 4);
         KlineHistory.Synthesize(klines, Instrument, minutes, windows, synthetic);
+        if (synthetic.Count > 0 && HistoryError != null) HistoryError = null;
         return KlineHistory.MergeByTime(synthetic, Merged());
     }
 
@@ -503,6 +504,19 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
         var inner = ex;
         while (inner.InnerException != null) inner = inner.InnerException;
         HistoryError ??= inner != ex ? $"{ex.Message} ({inner.Message})" : ex.Message;
+        try
+        {
+            if (RecordingRoot != null)
+            {
+                var logPath = Path.Combine(Path.GetDirectoryName(RecordingRoot) ?? RecordingRoot, "history.log");
+                File.AppendAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{Instrument.FeedId}:{Instrument.Symbol}] {HistoryError}
+");
+            }
+        }
+        catch
+        {
+            // sin disco
+        }
     }
 
     /// <summary>Raíz de la caché de días resumidos por hora (null = no se resume: lo que no entra va en velas).</summary>

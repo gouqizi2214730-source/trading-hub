@@ -58,7 +58,18 @@ public sealed class BinanceFeed : IMarketDataFeed, ITickerStatsProvider, IKlineH
         for (int attempt = 0; ; attempt++)
         {
             await ThrottleAsync(weight, ct).ConfigureAwait(false);
-            using var resp = await _http.GetAsync(RestBase + pathAndQuery, ct).ConfigureAwait(false);
+            HttpResponseMessage resp;
+            try
+            {
+                resp = await _http.GetAsync(RestBase + pathAndQuery, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && attempt < 2)
+            {
+                await Task.Delay(600 * (attempt + 1), ct).ConfigureAwait(false);
+                continue;
+            }
+
+            using var _ = resp;
             if (resp.Headers.TryGetValues("X-MBX-USED-WEIGHT-1M", out var vals) && int.TryParse(vals.FirstOrDefault(), out var w))
                 _usedWeight = w;
             if ((int)resp.StatusCode is 429 or 418)
@@ -276,6 +287,11 @@ public sealed class BinanceFeed : IMarketDataFeed, ITickerStatsProvider, IKlineH
         Func<IReadOnlyList<Trade>, bool> onBatch, IProgress<double>? progress, CancellationToken ct)
     {
         string sym = instrument.Symbol;
+        // La API REST /aggTrades solo entrega 1000 operaciones por pedido (peso 20 en futuros): pedir más de 2 horas
+        // seguidas por REST agota el límite de 2000/minuto. Los días cerrados ya vienen de data.binance.vision; por REST
+        // se traen como máximo las últimas 2 horas de ticks en vivo y el resto de hoy se completa al instante con velas 1m.
+        if (toUtc - fromUtc > TimeSpan.FromHours(2) && !fromId.HasValue)
+            fromUtc = toUtc.AddHours(-2);
         long startMs = new DateTimeOffset(fromUtc).ToUnixTimeMilliseconds();
         long endMs = new DateTimeOffset(toUtc).ToUnixTimeMilliseconds();
 

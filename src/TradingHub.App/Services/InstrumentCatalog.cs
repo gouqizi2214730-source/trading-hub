@@ -32,9 +32,52 @@ public static class InstrumentCatalog
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             var cached = Read(profileId);
-            if (cached.Count == 0) throw;
-            return cached;
+            if (cached.Count > 0) return cached;
+            var disk = SynthesizeFromDisk(feed, profileId);
+            if (disk.Count > 0) return disk;
+            throw;
         }
+    }
+
+    private static IReadOnlyList<Instrument> SynthesizeFromDisk(IMarketDataFeed feed, string profileId)
+    {
+        var symbols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var res = new List<Instrument>();
+        string feedId = feed.Id;
+        foreach (var root in new[] { AppPaths.Ticks, AppPaths.Klines })
+        {
+            var dir = Path.Combine(root, feedId);
+            if (Directory.Exists(dir))
+            {
+                foreach (var d in Directory.EnumerateDirectories(dir))
+                    symbols.Add(Path.GetFileName(d));
+            }
+        }
+
+        if (feedId is "binance-futures" or "binance-spot" or "bybit-linear" or "bybit-spot")
+        {
+            foreach (var p in new[] { "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT" })
+                symbols.Add(p);
+        }
+
+        foreach (var sym in symbols.OrderBy(s => s))
+        {
+            decimal tick = TradingHub.Data.HistorySources.StoredTickSize(AppPaths.Ticks, feedId, sym) ?? 0.01m;
+            res.Add(new Instrument
+            {
+                Symbol = sym,
+                FeedId = feedId,
+                Exchange = feed.DisplayName,
+                TickSize = tick,
+                VolumeStep = 0.001m,
+                PointValue = 1m,
+                BaseAsset = sym.EndsWith("USDT", StringComparison.OrdinalIgnoreCase) ? sym[..^4] : sym,
+                QuoteAsset = sym.EndsWith("USDT", StringComparison.OrdinalIgnoreCase) ? "USDT" : "",
+                Description = $"{sym} ({feed.DisplayName})",
+            });
+        }
+
+        return res;
     }
 
     private static void Save(string profileId, IReadOnlyList<Instrument> list)
