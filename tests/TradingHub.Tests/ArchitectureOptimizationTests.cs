@@ -63,34 +63,6 @@ public class ArchitectureOptimizationTests
     }
 
     [Fact]
-    public void Lang_cortocircuita_numeros_puros_y_conserva_traducciones_calientes_en_cache_de_dos_generaciones()
-    {
-        Lang.Load(Lang.Chinese);
-        try
-        {
-            Assert.Null(Lang.Translate("84700.5"));
-            Assert.Null(Lang.Translate("+12.40%"));
-            Assert.Null(Lang.Translate("12:34:56"));
-
-            string hotKey = "Ajustes";
-            string? hotVal = Lang.Translate(hotKey);
-            Assert.NotNull(hotVal);
-
-            for (int i = 0; i < 12_000; i++)
-            {
-                _ = Lang.Translate(hotKey);
-                _ = Lang.Translate($"Texto dinámico de prueba {i}");
-            }
-
-            Assert.Equal(hotVal, Lang.Translate(hotKey));
-        }
-        finally
-        {
-            Lang.Load(Lang.Spanish);
-        }
-    }
-
-    [Fact]
     public void ChartRenderer_reutiliza_capa_estatica_SKPicture_al_mover_cruz_y_dibujar_objetos()
     {
         var data = new InstrumentData(Btc, new SimulatedFeed());
@@ -262,5 +234,37 @@ public class ArchitectureOptimizationTests
         Assert.Equal(1.5m, broker.Position!.Volume);
         service.ReversePosition();
         Assert.Equal(-1.5m, broker.Position!.Volume);
+    }
+}
+
+[Collection("Idioma")]
+public class LangCacheOptimizationTests
+{
+    [Fact]
+    public void Lang_cortocircuita_numeros_puros_y_conserva_traducciones_calientes_en_cache_de_dos_generaciones()
+    {
+        Lang.Load(Lang.Chinese);
+        try
+        {
+            Assert.Null(Lang.Translate("84700.5"));
+            Assert.Null(Lang.Translate("+12.40%"));
+            Assert.Null(Lang.Translate("12:34:56"));
+
+            string hotKey = "Ajustes";
+            string? hotVal = Lang.Translate(hotKey);
+            Assert.NotNull(hotVal);
+
+            for (int i = 0; i < 12_000; i++)
+            {
+                _ = Lang.Translate(hotKey);
+                _ = Lang.Translate($"Texto dinámico de prueba {i}");
+            }
+
+            Assert.Equal(hotVal, Lang.Translate(hotKey));
+        }
+        finally
+        {
+            Lang.Load(Lang.Spanish);
+        }
     }
 }

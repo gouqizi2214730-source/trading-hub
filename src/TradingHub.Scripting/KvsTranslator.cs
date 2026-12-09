@@ -130,6 +130,35 @@ public static class KvsTranslator
 
     private static string Str(string s) => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
 
+    /// <summary>Ruta en una directiva #line de C#: no interpreta secuencias de escape (en Windows \ no se duplica).</summary>
+    private static string LinePath(string path) => "\"" + path.Replace("\"", "\\\"") + "\"";
+
+    private static (int Opens, int Closes, int LastCloseIndex) CountBracesOutsideStrings(string line)
+    {
+        int opens = 0, closes = 0, lastClose = -1;
+        bool inStr = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (inStr)
+            {
+                if (c == '\\' && i + 1 < line.Length) { i++; continue; }
+                if (c == '"') inStr = false;
+                continue;
+            }
+
+            if (c == '"') inStr = true;
+            else if (c == '{') opens++;
+            else if (c == '}')
+            {
+                closes++;
+                lastClose = i;
+            }
+        }
+
+        return (opens, closes, lastClose);
+    }
+
     /// <summary>Traduce un script .kvs a C#. <paramref name="path"/> se usa en las directivas #line (errores con la línea del .kvs).</summary>
     public static string Translate(string source, string fileNameWithoutExtension, string path)
     {
@@ -152,7 +181,7 @@ public static class KvsTranslator
             if (t.Length == 0) continue;
             if (block != null)
             {
-                int opens = t.Count(c => c == '{'), closes = t.Count(c => c == '}');
+                var (opens, closes, lastClose) = CountBracesOutsideStrings(t);
                 if (depth + opens - closes <= 0 && t == "}")
                 {
                     block = null;
@@ -164,7 +193,7 @@ public static class KvsTranslator
                 if (depth <= 0)
                 {
                     // «x = 1 }»: lo de antes de la llave de cierre del bloque
-                    var inner = t[..t.LastIndexOf('}')].Trim();
+                    var inner = lastClose >= 0 ? t[..lastClose].Trim() : t;
                     if (inner.Length > 0) block.Add((inner, ln));
                     block = null;
                     depth = 0;
@@ -300,7 +329,7 @@ public static class KvsTranslator
         sb.AppendLine($"    private readonly KvsRuntime _f;");
         foreach (var p in parms)
         {
-            sb.AppendLine($"#line {p.Line} {Str(path)}");
+            sb.AppendLine($"#line {p.Line} {LinePath(path)}");
             sb.Append($"    [Display(Name = {Str(p.Name)}, GroupName = \"Parámetros\", Order = {p.Line}{(p.Description != null ? ", Description = " + Str(p.Description) : "")})]");
             if (!p.IsBool && (p.Min != null || p.Max != null))
                 sb.Append($" [Range({(p.Min != null ? Num(p.Min, p.Line) : "double.MinValue")}, {(p.Max != null ? Num(p.Max, p.Line) : "double.MaxValue")})]");
@@ -312,7 +341,7 @@ public static class KvsTranslator
         sb.AppendLine("#line default");
         sb.AppendLine($"    public {cls}() : base(true)");
         sb.AppendLine("    {");
-        sb.AppendLine("        _f = new KvsRuntime(SITES);");
+        sb.AppendLine("        _f = new KvsRuntime(__KVS_SITE_COUNT__);");
         if (!overlayAll) sb.AppendLine("        Panel = IndicatorDataProvider.NewPanel;");
         sb.AppendLine($"        DataSeries[0] = O_{outputs[0].Name};");
         foreach (var o in outputs.Skip(1)) sb.AppendLine($"        DataSeries.Add(O_{o.Name});");
@@ -353,7 +382,7 @@ public static class KvsTranslator
         sb.AppendLine("    }");
         sb.AppendLine("}");
         sb.AppendLine("}");
-        return sb.ToString().Replace("SITES", Math.Max(1, sites).ToString(CultureInfo.InvariantCulture));
+        return sb.ToString().Replace("__KVS_SITE_COUNT__", Math.Max(1, sites).ToString(CultureInfo.InvariantCulture));
     }
 
     private static string InputLine(Input x, string path)
@@ -381,12 +410,12 @@ public static class KvsTranslator
             "book.delta" => $"(KvsRuntime.Book(GetDepthSamples(bar), {within}) is var bk ? bk.Bid - bk.Ask : double.NaN)",
             _ => throw new KvsException(x.Line, $"Entrada «{x.Source}»: ohlcv.open/high/low/close/volume/hl2/hlc3/ohlc4/time, trades.volume/buy/sell/delta/count o book.bid/ask/delta"),
         };
-        return $"#line {x.Line} {Str(path)}\n        S_{x.Name}.Set(bar, {expr});";
+        return $"#line {x.Line} {LinePath(path)}\n        S_{x.Name}.Set(bar, {expr});";
     }
 
     private static string Statement(string text, int ln, Func<string, int, string> expr, HashSet<string> series, string path)
     {
-        string head = $"#line {ln} {Str(path)}\n        ";
+        string head = $"#line {ln} {LinePath(path)}\n        ";
         var t = text.Trim().TrimEnd(';').Trim();
         Match m;
         if (t is "{" or "}" or "} else {" or "else {") return head + t;

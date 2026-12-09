@@ -112,8 +112,8 @@ internal sealed class ConfigRun
 
     /// <summary>Capital por hora: la hora del último punto, el último valor y el mínimo de esa hora.</summary>
     public long[] HourTimes { get; init; } = Array.Empty<long>();
-    public float[] HourLast { get; init; } = Array.Empty<float>();
-    public float[] HourMin { get; init; } = Array.Empty<float>();
+    public double[] HourLast { get; init; } = Array.Empty<double>();
+    public double[] HourMin { get; init; } = Array.Empty<double>();
     public string? Error { get; init; }
     public bool Ok => Error == null;
 
@@ -147,7 +147,7 @@ internal sealed class ConfigCache
         _context = context;
         _space = space;
         _ct = ct;
-        Crypto = data.Instrument.FeedId.StartsWith("binance", StringComparison.Ordinal) || data.Instrument.FeedId.StartsWith("bybit", StringComparison.Ordinal);
+        Crypto = data.Instrument.Is24x7;
     }
 
     public bool Crypto { get; }
@@ -188,13 +188,13 @@ internal sealed class ConfigCache
 
         // capital por hora (último y mínimo): alcanza para el drawdown y los retornos diarios de cualquier ventana
         var times = new List<long>();
-        var last = new List<float>();
-        var min = new List<float>();
+        var last = new List<double>();
+        var min = new List<double>();
         long hour = long.MinValue;
         foreach (var e in r.Equity)
         {
             long h = e.Time.Ticks / TimeSpan.TicksPerHour;
-            float v = (float)e.Equity;
+            double v = (double)e.Equity;
             if (h != hour)
             {
                 hour = h;
@@ -231,12 +231,70 @@ internal sealed class ConfigCache
             return PerformanceMetrics.Compute(trades, equity, Capital, Crypto, 0, 0);
         });
 
-    /// <summary>Las operaciones y el capital de un rango, empezando en <paramref name="capital"/>.</summary>
+    /// <summary>Las operaciones y el capital de un rango, empezando en <paramref name="capital"/> (sin fuga de futuro ni contaminación de frontera).</summary>
     public (List<ClosedTrade> Trades, List<EquityPoint> Equity) Slice(ConfigRun run, DateTime from, DateTime to, decimal capital)
     {
         var trades = new List<ClosedTrade>();
+        bool hasCrossBoundary = false;
+
+        // verificar si alguna operación abierta antes de 'from' cruza el inicio de la ventana
         int i = LowerEntry(run.Trades, from);
-        for (; i < run.Trades.Length && run.Trades[i].EntryTime < to; i++) trades.Add(run.Trades[i]);
+        for (int p = i - 1; p >= 0; p--)
+        {
+            if (run.Trades[p].ExitTime > from)
+            {
+                hasCrossBoundary = true;
+                break;
+            }
+        }
+
+        // incluir solo operaciones estrictamente contenidas en [from, to] para eliminar sesgo de futuro (look-ahead)
+        for (; i < run.Trades.Length && run.Trades[i].EntryTime < to; i++)
+        {
+            var tr = run.Trades[i];
+            if (tr.ExitTime <= to) trades.Add(tr);
+            else hasCrossBoundary = true;
+        }
+
+        if (hasCrossBoundary)
+        {
+            // reconstruir la curva de capital estrictamente con las operaciones contenidas en la ventana,
+            // conservando puntos diarios para Sharpe/Sortino y el MAE intra-operación para MaxDrawdown
+            var ordered = trades.OrderBy(static x => x.ExitTime).ToList();
+            var cleanEq = new List<EquityPoint>(ordered.Count * 2 + 32);
+            decimal eq = capital, peak = capital;
+            int ti = 0;
+            var curDay = from.Date;
+            var endDay = to > from ? to.AddTicks(-1).Date : from.Date;
+            cleanEq.Add(new EquityPoint(from, capital, 0));
+
+            while (curDay <= endDay)
+            {
+                var nextDay = curDay.AddDays(1);
+                var dayEnd = nextDay < to ? nextDay : to;
+                while (ti < ordered.Count && ordered[ti].ExitTime <= dayEnd)
+                {
+                    var tr = ordered[ti++];
+                    if (tr.Mae < 0)
+                    {
+                        decimal trough = eq + tr.Mae;
+                        var troughTime = tr.EntryTime >= from && tr.EntryTime <= tr.ExitTime ? tr.EntryTime : tr.ExitTime;
+                        cleanEq.Add(new EquityPoint(troughTime, trough, Math.Max(0m, peak - trough)));
+                    }
+
+                    eq += tr.NetPnl;
+                    if (eq > peak) peak = eq;
+                    cleanEq.Add(new EquityPoint(tr.ExitTime, eq, peak - eq));
+                }
+
+                if (dayEnd > from)
+                    cleanEq.Add(new EquityPoint(dayEnd, eq, Math.Max(0m, peak - eq)));
+                curDay = nextDay;
+            }
+
+            return (trades, cleanEq);
+        }
+
         int a = Lower(run.HourTimes, from.Ticks), b = Lower(run.HourTimes, to.Ticks);
         double start = a > 0 ? run.HourLast[a - 1] : (double)_settings.InitialCapital;
         var equity = new List<EquityPoint>(Math.Max(0, (b - a) * 2));

@@ -10,7 +10,7 @@ namespace TradingHub.Feeds.Rithmic;
 /// </summary>
 public sealed class RithmicBroker : ITradingAccount, IDisposable
 {
-    private readonly InstrumentData _data;
+    private InstrumentData _data;
     private readonly RithmicTradingSession _session;
     private readonly Func<CancellationToken, Task<(string Symbol, string Exchange)>> _contract;
     private readonly string _account;
@@ -43,8 +43,11 @@ public sealed class RithmicBroker : ITradingAccount, IDisposable
     /// <summary>Las cuentas de práctica (Paper Trading, Test) no son reales; el resto sí.</summary>
     public bool IsReal => !_session.IsPractice;
 
-    public Instrument Instrument => _data.Instrument;
-    public decimal LastPrice => _data.LastPrice;
+    public InstrumentData Data => Volatile.Read(ref _data);
+    public void RebindData(InstrumentData data) => Volatile.Write(ref _data, data);
+
+    public Instrument Instrument => Volatile.Read(ref _data).Instrument;
+    public decimal LastPrice => Volatile.Read(ref _data).LastPrice;
     public Position Position { get; }
     public IEnumerable<Order> ActiveOrders => _active;
     public string? LastError { get; private set; }
@@ -142,17 +145,25 @@ public sealed class RithmicBroker : ITradingAccount, IDisposable
             // las nuestras que todavía no aparecieron en Rithmic (recién mandadas)
             foreach (var o in _byTag.Values)
                 if (o.State == OrderStates.Active && o.ExchangeOrderId.Length == 0 && seen.Add(o)) active.Add(o);
+
+            // liberar entradas terminadas para evitar crecimiento indefinido
+            if (_byBasket.Count > 256)
+                foreach (var k in _byBasket.Where(kv => kv.Value.State != OrderStates.Active).Select(kv => kv.Key).ToList())
+                    _byBasket.Remove(k);
+            if (_byTag.Count > 256)
+                foreach (var k in _byTag.Where(kv => kv.Value.State != OrderStates.Active).Select(kv => kv.Key).ToList())
+                    _byTag.Remove(k);
         }
 
         _active = active;
         var p = _session.PositionFor(_account, c.Symbol, c.Exchange);
-        Position.Volume = p?.Net ?? 0;
-        Position.AveragePrice = p?.AvgPrice ?? 0;
-        Position.RealizedPnL = p?.ClosedPnl ?? 0;
+        decimal vol = p?.Net ?? 0;
+        decimal avg = p?.AvgPrice ?? 0;
+        decimal realized = p?.ClosedPnl ?? 0;
         decimal open = p?.OpenPnl ?? 0;
-        if (open == 0 && Position.Volume != 0 && LastPrice > 0 && Position.AveragePrice > 0)
-            open = (LastPrice - Position.AveragePrice) * Position.Volume * (Instrument.PointValue > 0 ? Instrument.PointValue : 1);
-        Position.UnrealizedPnL = open;
+        if (open == 0 && vol != 0 && LastPrice > 0 && avg > 0)
+            open = (LastPrice - avg) * vol * (Instrument.PointValue > 0 ? Instrument.PointValue : 1);
+        Position.Update(vol, avg, open, realized);
         Changed?.Invoke();
     }
 

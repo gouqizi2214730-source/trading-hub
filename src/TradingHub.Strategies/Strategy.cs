@@ -67,6 +67,7 @@ public sealed class StrategyOrder
     public bool IsProtective { get; internal init; }
 
     internal long SubmittedAt { get; init; }
+    internal long PriceTicks { get; set; }
     internal bool Marketable { get; init; }
     internal string? OcoGroup { get; init; }
     internal object? Live { get; set; }
@@ -74,6 +75,8 @@ public sealed class StrategyOrder
     /// <summary>En vivo: cantidad real enviada a la cuenta (con el tamaño de la cartera) y cuánto ya se contabilizó.</summary>
     internal decimal LiveQuantity { get; set; }
     internal decimal Booked { get; set; }
+    internal decimal BookedCommission { get; set; }
+    internal decimal BookedNotional { get; set; }
 
     public bool IsActive => State == StrategyOrderState.Active;
 

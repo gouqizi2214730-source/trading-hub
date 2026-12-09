@@ -41,6 +41,15 @@ internal sealed class LiveRiskAgent
         if (_running.TryGetValue(portfolioId, out var cts)) cts.Cancel();
     }
 
+    public void CancelAll()
+    {
+        foreach (var cts in _running.Values.ToList())
+        {
+            try { cts.Cancel(); }
+            catch { /* ya cancelado */ }
+        }
+    }
+
     private void Touch() => Version++;
 
     /// <summary>Revisa qué portafolios toca revisar (si hubo operaciones nuevas o pasó mucho tiempo).</summary>

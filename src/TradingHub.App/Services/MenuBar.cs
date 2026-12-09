@@ -130,7 +130,7 @@ internal sealed class MenuBar
 
         Sep();
         var positions = new List<MenuLine>();
-        foreach (var a in _svc.AccountCenter.Accounts())
+        foreach (var a in _svc.AccountCenter.Accounts(connectSessions: false))
         {
             try
             {

@@ -69,6 +69,144 @@ public class OrderSplitDetector : Indicator
     [Range(3, 50)]
     public int MinSlices { get => _minSlices; set { _minSlices = Math.Clamp(value, 3, 50); RecalculateValues(); } }
 
+    private struct SideStats
+    {
+        public int Count;
+        public double SumQty;
+        public double QtyMean, QtyM2;
+        public decimal Notional;
+        public long LastTicks;
+        public int DtCount;
+        public double DtMean, DtM2;
+
+        public void Reset()
+        {
+            Count = 0;
+            SumQty = 0;
+            QtyMean = QtyM2 = 0;
+            Notional = 0m;
+            LastTicks = long.MinValue;
+            DtCount = 0;
+            DtMean = DtM2 = 0;
+        }
+
+        public void Add(double qty, decimal notional, long timeTicks)
+        {
+            Count++;
+            SumQty += qty;
+            double dq = qty - QtyMean;
+            QtyMean += dq / Count;
+            QtyM2 += dq * (qty - QtyMean);
+            Notional += notional;
+            if (LastTicks != long.MinValue)
+            {
+                long dt = timeTicks - LastTicks;
+                if (dt > 0)
+                {
+                    DtCount++;
+                    double ddt = dt - DtMean;
+                    DtMean += ddt / DtCount;
+                    DtM2 += ddt * (dt - DtMean);
+                }
+            }
+
+            LastTicks = timeTicks;
+        }
+    }
+
+    private int _liveBar = -1;
+    private long _liveBarTimeTicks;
+    private int _liveOffset;
+    private bool _liveAnyTrade;
+    private SideStats _liveBuy, _liveSell;
+    private Action<BarTrade>? _tradeVisitor;
+
+    private void AccumulateTrade(BarTrade tr)
+    {
+        if (tr.Id < 0 || tr.Volume <= 0) return;
+        _liveAnyTrade = true;
+        double q = (double)tr.Volume;
+        decimal notional = tr.Volume * tr.Price;
+        if (tr.IsBuy) _liveBuy.Add(q, notional, tr.Time.Ticks);
+        else _liveSell.Add(q, notional, tr.Time.Ticks);
+    }
+
+    protected override void OnRecalculate()
+    {
+        _liveBar = -1;
+        _liveBarTimeTicks = 0;
+        _liveOffset = 0;
+        _liveAnyTrade = false;
+        _liveBuy.Reset();
+        _liveSell.Reset();
+    }
+
+    private static (int Score, decimal SignedNotionalUsd, bool IsBuy) ScoreFromStats(
+        in SideStats buy,
+        in SideStats sell,
+        int minSlices,
+        decimal minNotionalUsd)
+    {
+        bool isBuy = buy.Notional >= sell.Notional;
+        ref readonly var dom = ref (isBuy ? ref buy : ref sell);
+        double totalQty = buy.SumQty + sell.SumQty;
+        if (dom.Count < minSlices || totalQty <= 0 || dom.Notional < minNotionalUsd)
+            return (0, 0m, isBuy);
+
+        // 1. Regularidad de tamaño (CV = std / mean) mediante Welford O(1)
+        double cv = dom.QtyMean > 1e-12 ? Math.Sqrt(Math.Max(0.0, dom.QtyM2) / dom.Count) / dom.QtyMean : 2.0;
+        double sizeScore = Math.Clamp(1.0 - (cv / 1.6), 0.0, 1.0) * 35.0;
+
+        // 2. Dominancia direccional
+        double dirRatio = dom.SumQty / totalQty;
+        double dirScore = Math.Clamp((dirRatio - 0.5) * 2.0, 0.0, 1.0) * 30.0;
+
+        // 3. Regularidad temporal entre sub-órdenes (intervalos Δt > 0 consistentes = firma TWAP)
+        double timeScore = 0;
+        if (dom.DtCount >= Math.Max(2, minSlices / 2))
+        {
+            double dtCv = dom.DtMean > 1e-9 ? Math.Sqrt(Math.Max(0.0, dom.DtM2) / dom.DtCount) / dom.DtMean : 2.0;
+            timeScore = Math.Clamp(1.0 - (dtCv / 1.8), 0.0, 1.0) * 20.0;
+        }
+
+        // 4. Densidad de sub-órdenes
+        double sliceScore = Math.Clamp((double)dom.Count / (minSlices * 2.0), 0.0, 1.0) * 15.0;
+
+        int totalScore = (int)Math.Round(Math.Clamp(sizeScore + dirScore + timeScore + sliceScore, 0.0, 100.0));
+        decimal signedNotional = isBuy ? dom.Notional : -dom.Notional;
+        return (totalScore, signedNotional, isBuy);
+    }
+
+    /// <summary>
+    /// Analiza operaciones individuales reales (tamaño, dominancia direccional y regularidad de intervalo temporal Δt)
+    /// para detectar ejecución algorítmica TWAP/VWAP; en velas sintéticas sin ticks cae a niveles del footprint.
+    /// </summary>
+    public static (int Score, decimal SignedNotionalUsd, bool IsBuy) EvaluateBarOrderSplit(
+        IEnumerable<BarTrade> trades,
+        IndicatorCandle candle,
+        int minSlices,
+        decimal minNotionalUsd)
+    {
+        var buy = default(SideStats);
+        var sell = default(SideStats);
+        buy.Reset();
+        sell.Reset();
+        bool anyTrade = false;
+
+        foreach (var tr in trades)
+        {
+            if (tr.Id < 0 || tr.Volume <= 0) continue;
+            anyTrade = true;
+            double q = (double)tr.Volume;
+            decimal notional = tr.Volume * tr.Price;
+            if (tr.IsBuy) buy.Add(q, notional, tr.Time.Ticks);
+            else sell.Add(q, notional, tr.Time.Ticks);
+        }
+
+        if (!anyTrade) return EvaluateBarOrderSplit(candle, minSlices, minNotionalUsd);
+        return ScoreFromStats(in buy, in sell, minSlices, minNotionalUsd);
+    }
+
     public static (int Score, decimal SignedNotionalUsd, bool IsBuy) EvaluateBarOrderSplit(
         IndicatorCandle candle,
         int minSlices,
@@ -138,7 +276,21 @@ public class OrderSplitDetector : Indicator
     protected override void OnCalculate(int bar, decimal value)
     {
         var c = GetCandle(bar);
-        var (score, signedNotional, isBuy) = EvaluateBarOrderSplit(c, _minSlices, _minNotionalUsd);
+        if (bar != _liveBar || c.Time.Ticks != _liveBarTimeTicks)
+        {
+            _liveBar = bar;
+            _liveBarTimeTicks = c.Time.Ticks;
+            _liveOffset = 0;
+            _liveAnyTrade = false;
+            _liveBuy.Reset();
+            _liveSell.Reset();
+        }
+
+        _tradeVisitor ??= AccumulateTrade;
+        _liveOffset = VisitTrades(bar, _liveOffset, _tradeVisitor);
+        var (score, signedNotional, isBuy) = _liveAnyTrade
+            ? ScoreFromStats(in _liveBuy, in _liveSell, _minSlices, _minNotionalUsd)
+            : EvaluateBarOrderSplit(c, _minSlices, _minNotionalUsd);
         bool confirmed = score >= _minScore;
 
         if (_view == SplitViewMode.PatternScore)

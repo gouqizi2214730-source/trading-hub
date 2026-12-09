@@ -14,6 +14,8 @@ public sealed class DomView : SkiaView
     private readonly DomRenderer _renderer = new();
     private float? _mouseY;
 
+    public void DisposeRenderer() => _renderer.Dispose();
+
     private DomModel? _dom;
 
     public DomModel? Dom
@@ -21,6 +23,8 @@ public sealed class DomView : SkiaView
         get => _dom;
         set
         {
+            if (ReferenceEquals(_dom, value)) return;
+            _dom?.Dispose();
             _dom = value;
             if (value != null) AutoCenterChanged?.Invoke(value.AutoCenter);
         }
@@ -117,6 +121,8 @@ public sealed class DomView : SkiaView
 public sealed class TapeView : SkiaView
 {
     private readonly TapeRenderer _renderer = new();
+
+    public void DisposeRenderer() => _renderer.Dispose();
 
     public TapeModel? Tape { get; set; }
 

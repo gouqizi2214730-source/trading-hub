@@ -10,13 +10,37 @@ namespace TradingHub.Charting.Rendering;
 /// Dibuja el footprint componiendo, dentro de cada vela, las columnas que eligió el usuario
 /// (escaleras, perfiles, celdas, vela finita, espacios). Ver <see cref="FootprintLayout"/>.
 /// </summary>
-internal sealed class FootprintRenderer
+internal sealed class FootprintRenderer : IDisposable
 {
     private readonly SKPaint _fill = new() { IsAntialias = false, Style = SKPaintStyle.Fill };
     private readonly SKPaint _stroke = new() { IsAntialias = false, Style = SKPaintStyle.Stroke, StrokeWidth = 1 };
     private readonly SKPaint _text = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
+    private readonly Ctx _ctx = new();
+    private (float Left, float Right)[] _rects = Array.Empty<(float, float)>();
+    private LevelData[] _aggPool = new LevelData[2048];
+    private BarAgg[] _barAggs = new BarAgg[128];
+
+    private struct BarAgg
+    {
+        public int Offset;
+        public long AggMin, AggMax, PocRow;
+        public decimal PocVolume;
+        public Stats BarStats;
+        public bool Valid;
+    }
 
     private const float ColumnGap = 2;
+    private const int MaxAggRowsPerBar = 4096;
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _fill.Dispose();
+        _stroke.Dispose();
+        _text.Dispose();
+    }
 
     /// <summary>Máximos usados para escalar colores y barras.</summary>
     private struct Stats
@@ -49,12 +73,13 @@ internal sealed class FootprintRenderer
 
         // filas agregadas (factor K de filas base por fila visible)
         public int K = 1;
-        public LevelData[] Agg = new LevelData[64];
+        public LevelData[] Agg = Array.Empty<LevelData>();
+        public int AggOffset;
         public long AggMin, AggMax;
         public long PocRow;
         public decimal PocVolume;
 
-        public LevelData Get(long r) => r < AggMin || r > AggMax ? default : Agg[r - AggMin];
+        public LevelData Get(long r) => r < AggMin || r > AggMax ? default : Agg[AggOffset + (int)(r - AggMin)];
 
         /// <summary>Fila agregada de un precio en ticks.</summary>
         public long RowOfTicks(long ticks) => CandleSeries.FloorDiv(ticks, (long)Series.PriceStep * K);
@@ -65,50 +90,103 @@ internal sealed class FootprintRenderer
             long step = (long)Series.PriceStep * K;
             return (r * step + (step - 1) / 2m) * Series.Instrument.TickSize;
         }
+        public int Decimals;
+        public SKFont Font = null!, Bold = null!, Small = null!;
+        public float BaseOff;
+        public float GapY;
+        public decimal VolumeStep;
+    }
 
-        /// <summary>Agrupa los niveles de la vela en filas de K filas base.</summary>
-        public void Aggregate(TradingHub.Data.Candle c)
+    /// <summary>Agrupa los niveles de una vela en el pool plano en una sola pasada sin enumeradores en heap.</summary>
+    private BarAgg AggregateIntoPool(TradingHub.Data.Candle c, int k, long clampBotRow, long clampTopRow, ref int poolUsed)
+    {
+        var lv = c.Levels;
+        var res = new BarAgg { AggMin = 0, AggMax = -1 };
+        if (lv.IsEmpty) return res;
+
+        long rawMin = CandleSeries.FloorDiv(lv.MinRow, k);
+        long rawMax = CandleSeries.FloorDiv(lv.MaxRow, k);
+        long span = rawMax - rawMin + 1;
+        long aggMin = rawMin;
+        long aggMax = rawMax;
+        if (span <= 0 || span > MaxAggRowsPerBar)
         {
-            var lv = c.Levels;
-            PocRow = 0;
-            PocVolume = 0;
-            if (lv.IsEmpty)
-            {
-                AggMin = 0;
-                AggMax = -1;
-                return;
-            }
+            // Vela dispersa con rango extremo: acotar a ventana visible para evitar asignaciones gigantes
+            aggMin = Math.Max(rawMin, clampBotRow - 2);
+            aggMax = Math.Min(rawMax, clampTopRow + 2);
+            if (aggMax < aggMin) return res;
+            if (aggMax - aggMin + 1 > MaxAggRowsPerBar)
+                aggMax = aggMin + MaxAggRowsPerBar - 1;
+        }
 
-            AggMin = CandleSeries.FloorDiv(lv.MinRow, K);
-            AggMax = CandleSeries.FloorDiv(lv.MaxRow, K);
-            int n = (int)(AggMax - AggMin + 1);
-            if (Agg.Length < n) Agg = new LevelData[Math.Max(n, Agg.Length * 2)];
-            Array.Clear(Agg, 0, n);
-            foreach (var (row, d) in lv.Enumerate())
+        int n = (int)(aggMax - aggMin + 1);
+        if (n <= 0) return res;
+        if (poolUsed + n > _aggPool.Length)
+        {
+            int nextSize = Math.Max(poolUsed + n, _aggPool.Length * 2);
+            Array.Resize(ref _aggPool, nextSize);
+        }
+
+        int off = poolUsed;
+        Array.Clear(_aggPool, off, n);
+        poolUsed += n;
+
+        if (lv.IsDense)
+        {
+            for (long r = lv.MinRow; r <= lv.MaxRow; r++)
             {
-                ref var a = ref Agg[CandleSeries.FloorDiv(row, K) - AggMin];
+                ref readonly var d = ref lv.UnsafeAt(r);
+                if (d.IsEmpty) continue;
+                long ar = CandleSeries.FloorDiv(r, k);
+                if (ar < aggMin || ar > aggMax) continue;
+                ref var a = ref _aggPool[off + (int)(ar - aggMin)];
                 a.Bid += d.Bid;
                 a.Ask += d.Ask;
                 a.Between += d.Between;
                 a.Trades += d.Trades;
                 if (d.LastTimeTicks > a.LastTimeTicks) a.LastTimeTicks = d.LastTimeTicks;
             }
-
-            for (int i = 0; i < n; i++)
+        }
+        else
+        {
+            var pool = _aggPool;
+            lv.ForEachUnordered((r, d) =>
             {
-                var v = Agg[i].Volume;
-                if (v > PocVolume)
-                {
-                    PocVolume = v;
-                    PocRow = AggMin + i;
-                }
+                long ar = CandleSeries.FloorDiv(r, k);
+                if (ar < aggMin || ar > aggMax) return;
+                ref var a = ref pool[off + (int)(ar - aggMin)];
+                a.Bid += d.Bid;
+                a.Ask += d.Ask;
+                a.Between += d.Between;
+                a.Trades += d.Trades;
+                if (d.LastTimeTicks > a.LastTimeTicks) a.LastTimeTicks = d.LastTimeTicks;
+            });
+        }
+
+        var st = new Stats();
+        long pocRow = aggMin;
+        decimal pocVol = 0;
+        for (int i = 0; i < n; i++)
+        {
+            ref readonly var d = ref _aggPool[off + i];
+            if (d.IsEmpty) continue;
+            st.Take(in d);
+            var v = d.Volume;
+            if (v > pocVol)
+            {
+                pocVol = v;
+                pocRow = aggMin + i;
             }
         }
-        public int Decimals;
-        public SKFont Font = null!, Bold = null!, Small = null!;
-        public float BaseOff;
-        public float GapY;
-        public decimal VolumeStep;
+
+        res.Offset = off;
+        res.AggMin = aggMin;
+        res.AggMax = aggMax;
+        res.PocRow = pocRow;
+        res.PocVolume = pocVol;
+        res.BarStats = st;
+        res.Valid = true;
+        return res;
     }
 
     public bool CanShowClusters(ChartModel model, PanelLayout main, double barWidth) => barWidth >= 6 && main.RowHeight > 0;
@@ -138,42 +216,65 @@ internal sealed class FootprintRenderer
         double rowH = baseRowH * k;
 
         float fontPx = (float)Math.Clamp(rowH * 0.70, 7, 13);
-        var ctx = new Ctx
-        {
-            Model = model,
-            Main = main,
-            Series = series,
-            L = L,
-            T = t,
-            RowH = rowH,
-            Font = RenderContext.GetFont(t.FontFamily, fontPx, false, false),
-            Bold = RenderContext.GetFont(t.FontFamily, fontPx, true, false),
-            Small = RenderContext.GetFont(t.FontFamily, Math.Max(7, fontPx - 1.5f), false, false),
-            GapY = rowH > 7 ? 1 : 0,
-            VolumeStep = model.Instrument.VolumeStep,
-            K = k,
-        };
+        var ctx = _ctx;
+        ctx.Model = model;
+        ctx.Main = main;
+        ctx.Series = series;
+        ctx.L = L;
+        ctx.T = t;
+        ctx.RowH = rowH;
+        ctx.Font = RenderContext.GetFont(t.FontFamily, fontPx, false, false);
+        ctx.Bold = RenderContext.GetFont(t.FontFamily, fontPx, true, false);
+        ctx.Small = RenderContext.GetFont(t.FontFamily, Math.Max(7, fontPx - 1.5f), false, false);
+        ctx.GapY = rowH > 7 ? 1 : 0;
+        ctx.VolumeStep = model.Instrument.VolumeStep;
+        ctx.K = k;
 
-        // máximos sobre lo visible (si los colores no son por vela) — sobre las filas agregadas
+        int firstBar = Math.Max(0, layout.FirstVisible);
+        int lastBar = Math.Min(layout.LastVisible, series.Count - 1);
+        int visCount = Math.Max(0, lastBar - firstBar + 1);
+        if (visCount == 0) return;
+
+        long topRow = ctx.RowOfTicks(model.Instrument.ToTicks((decimal)main.Top)) + 1;
+        long botRow = ctx.RowOfTicks(model.Instrument.ToTicks((decimal)main.Bottom)) - 1;
+
+        if (_barAggs.Length < visCount) _barAggs = new BarAgg[Math.Max(visCount, _barAggs.Length * 2)];
+        int poolUsed = 0;
+
+        // pasada única: agrega cada vela visible una sola vez en el pool plano y acumula estadísticas globales y por vela
         var visible = new Stats();
         decimal visMaxVol = 0;
-        for (int i = Math.Max(0, layout.FirstVisible); i <= Math.Min(layout.LastVisible, series.Count - 1); i++)
+        for (int i = firstBar; i <= lastBar; i++)
         {
-            ctx.Aggregate(series[i]);
-            for (long r = ctx.AggMin; r <= ctx.AggMax; r++) visible.Take(ctx.Agg[r - ctx.AggMin]);
-            visMaxVol = Math.Max(visMaxVol, ctx.PocVolume);
+            var c = series[i];
+            if (c.Trades == 0 || c.IsSynthetic || (hiddenBars != null && hiddenBars.Contains(i)))
+            {
+                _barAggs[i - firstBar] = default;
+                continue;
+            }
+
+            var ba = AggregateIntoPool(c, k, botRow, topRow, ref poolUsed);
+            _barAggs[i - firstBar] = ba;
+            if (ba.Valid)
+            {
+                if (ba.BarStats.MaxVol > visible.MaxVol) visible.MaxVol = ba.BarStats.MaxVol;
+                if (ba.BarStats.MaxAbsDelta > visible.MaxAbsDelta) visible.MaxAbsDelta = ba.BarStats.MaxAbsDelta;
+                if (ba.BarStats.MaxSide > visible.MaxSide) visible.MaxSide = ba.BarStats.MaxSide;
+                if (ba.BarStats.MaxTrades > visible.MaxTrades) visible.MaxTrades = ba.BarStats.MaxTrades;
+                if (ba.PocVolume > visMaxVol) visMaxVol = ba.PocVolume;
+            }
         }
 
+        ctx.Agg = _aggPool;
         ctx.Decimals = ChooseDecimals(visMaxVol, model.Instrument.VolumeDecimals);
         ctx.BaseOff = -ctx.Font.Metrics.Ascent / 2f - ctx.Font.Metrics.Descent / 2f;
         int totDecimals = ChooseDecimals(visMaxVol * 20, model.Instrument.VolumeDecimals);
         var totalsFont = RenderContext.GetFont(t.FontFamily, Math.Clamp(fontPx + 1.5f, 9, 13), true, false);
 
-        long topRow = ctx.RowOfTicks(model.Instrument.ToTicks((decimal)main.Top)) + 1;
-        long botRow = ctx.RowOfTicks(model.Instrument.ToTicks((decimal)main.Bottom)) - 1;
-        var rects = new (float Left, float Right)[L.Columns.Count];
+        if (_rects.Length < L.Columns.Count) _rects = new (float Left, float Right)[L.Columns.Count];
+        var rects = _rects;
 
-        for (int i = Math.Max(0, layout.FirstVisible); i <= Math.Min(layout.LastVisible, series.Count - 1); i++)
+        for (int i = firstBar; i <= lastBar; i++)
         {
             var c = series[i];
             if (c.Trades == 0 || (hiddenBars != null && hiddenBars.Contains(i))) continue;
@@ -202,16 +303,15 @@ internal sealed class FootprintRenderer
                 continue;
             }
 
-            ctx.Aggregate(c);
-            ctx.MinRow = Math.Max(ctx.AggMin, botRow);
-            ctx.MaxRow = Math.Min(ctx.AggMax, topRow);
-            if (L.ProportionPerCandle)
-            {
-                var st = new Stats();
-                for (long r = ctx.AggMin; r <= ctx.AggMax; r++) st.Take(ctx.Agg[r - ctx.AggMin]);
-                ctx.S = st;
-            }
-            else ctx.S = visible;
+            ref readonly var ba = ref _barAggs[i - firstBar];
+            ctx.AggOffset = ba.Offset;
+            ctx.AggMin = ba.AggMin;
+            ctx.AggMax = ba.AggMax;
+            ctx.PocRow = ba.PocRow;
+            ctx.PocVolume = ba.PocVolume;
+            ctx.MinRow = Math.Max(ba.AggMin, botRow);
+            ctx.MaxRow = Math.Min(ba.AggMax, topRow);
+            ctx.S = L.ProportionPerCandle ? ba.BarStats : visible;
 
             for (int ci = 0; ci < L.Columns.Count; ci++)
             {

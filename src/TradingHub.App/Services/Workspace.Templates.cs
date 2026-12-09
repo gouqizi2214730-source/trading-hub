@@ -65,8 +65,7 @@ internal static partial class Workspace
         var dto = new ChartTemplateDto { Name = name.Trim(), Settings = JObject.FromObject(m.Settings, Serializer), BarWidth = m.Viewport.BarWidth };
         dto.Settings.Remove(nameof(ChartSettings.TimeZoneId));
         foreach (var slot in m.Indicators) dto.Indicators.Add(ToIndicatorDto(slot));
-        Directory.CreateDirectory(ChartTemplatesDir);
-        File.WriteAllText(Path.Combine(ChartTemplatesDir, FileName(name)), JsonConvert.SerializeObject(dto, Formatting.Indented, Settings));
+        TradingHub.Common.AtomicFile.WriteAllText(Path.Combine(ChartTemplatesDir, FileName(name)), JsonConvert.SerializeObject(dto, Formatting.Indented, Settings));
     }
 
     /// <summary>Aplica una plantilla a un gráfico: reemplaza su estilo, colores, lo que muestra y sus indicadores.</summary>
@@ -115,8 +114,7 @@ internal static partial class Workspace
         var props = SaveIndicator(ind, out var series);
         var dto = new IndicatorTemplateDto { Name = name.Trim(), Type = ind.GetType().FullName!, Properties = props, Series = series };
         var dir = IndicatorDir(ind.GetType());
-        Directory.CreateDirectory(dir);
-        File.WriteAllText(Path.Combine(dir, FileName(name)), JsonConvert.SerializeObject(dto, Formatting.Indented, Settings));
+        TradingHub.Common.AtomicFile.WriteAllText(Path.Combine(dir, FileName(name)), JsonConvert.SerializeObject(dto, Formatting.Indented, Settings));
     }
 
     public static bool ApplyIndicatorTemplate(Indicator ind, string name)

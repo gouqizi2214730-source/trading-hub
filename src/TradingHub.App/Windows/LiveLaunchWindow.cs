@@ -67,10 +67,20 @@ internal sealed class LiveLaunchWindow : Window
             _profile = profileId;
             _instrument = inst;
             _picker.SetCurrent(profileId, inst);
+            var prev = _data;
             _data = _svc.Open(profileId, inst);
+            if (prev != null) _svc.Hub.Release(prev);
             Ui.SyncAccounts(_account, _svc.AccountsFor(_data).ToList(), "sim", Ui.Down);
             if (_account.SelectedItem == null && _account.Items.Count > 0) _account.SelectedIndex = 0;
             UpdateWarning();
+        };
+        Closed += (_, _) =>
+        {
+            if (_data != null)
+            {
+                _svc.Hub.Release(_data);
+                _data = null;
+            }
         };
         _account.SelectionChanged += (_, _) => UpdateWarning();
         _strategy.SelectionChanged += (_, _) => _ = LoadStrategyAsync(null);

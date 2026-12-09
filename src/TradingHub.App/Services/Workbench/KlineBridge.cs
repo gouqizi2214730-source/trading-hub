@@ -13,6 +13,21 @@ public static class KlineBridge
 {
     private static readonly Dictionary<string, IKlineHistory> Fallback = new();
 
+    /// <summary>Libera los feeds públicos de respaldo creados por el puente de velas (al cerrar la app).</summary>
+    public static void DisposeFallback()
+    {
+        lock (Fallback)
+        {
+            foreach (var f in Fallback.Values)
+            {
+                try { (f as IDisposable)?.Dispose(); }
+                catch { /* cerrando */ }
+            }
+
+            Fallback.Clear();
+        }
+    }
+
     public static int Minutes(string interval)
     {
         interval = interval.Trim();

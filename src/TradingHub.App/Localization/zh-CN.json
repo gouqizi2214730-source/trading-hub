@@ -6017,5 +6017,7 @@
  "Mapa de calor: intervalo de muestreo actualizado": "流动性热力图：快照采样间隔已更新",
  "Mapa de calor: niveles de profundidad por lado actualizados": "流动性热力图：单边盘口深度档数已更新",
  "Mapa de calor: intervalo de compactación actualizado": "流动性热力图：远期归并压缩间隔已更新",
- "Mapa de calor: presupuesto de memoria por instrumento actualizado": "流动性热力图：单品种内存预算上限已更新"
+ "Mapa de calor: presupuesto de memoria por instrumento actualizado": "流动性热力图：单品种内存预算上限已更新",
+ "Centro fijo": "已锁定居中",
+ "▲ Fijar centro": "▲ 锁定居中"
 }

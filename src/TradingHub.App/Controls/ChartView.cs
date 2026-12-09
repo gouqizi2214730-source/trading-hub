@@ -10,10 +10,27 @@ namespace TradingHub.App.Controls;
 /// <summary>Control de gráfico: dibuja un <see cref="ChartModel"/> y traduce el mouse/teclado al controlador.</summary>
 public sealed class ChartView : SkiaView
 {
+    private static readonly Cursor CursorSizeNS = new(StandardCursorType.SizeNorthSouth);
+    private static readonly Cursor CursorSizeWE = new(StandardCursorType.SizeWestEast);
+    private static readonly Cursor CursorSizeAll = new(StandardCursorType.SizeAll);
+    private static readonly Cursor CursorHand = new(StandardCursorType.Hand);
+    private static readonly Cursor CursorArrow = new(StandardCursorType.Arrow);
+    private static readonly Cursor CursorIBeam = new(StandardCursorType.Ibeam);
+    private static readonly Cursor CursorCross = new(StandardCursorType.Cross);
+
     private readonly ChartRenderer _renderer = new();
     private readonly ChartRenderState _state = new();
     private ChartModel? _model;
     private ChartController? _controller;
+    private StdCursor _lastCursor = StdCursor.None;
+    private double _lastMoveX = double.NaN, _lastMoveY = double.NaN;
+
+    /// <summary>Libera los recursos nativos Skia del renderer (llamar solo al cerrar definitivamente la pestaña).</summary>
+    public void DisposeRenderer()
+    {
+        _inkTimer?.Stop();
+        _renderer.Dispose();
+    }
 
     public ChartModel? Model
     {
@@ -22,6 +39,8 @@ public sealed class ChartView : SkiaView
         {
             if (ReferenceEquals(_model, value)) return;
             _model = value;
+            _lastMoveX = double.NaN;
+            _lastMoveY = double.NaN;
             _controller = value != null ? new ChartController(value, _state) : null;
             if (_controller != null) _controller.ToolFinished += () => ToolFinished?.Invoke();
             if (_controller != null) _controller.DrawingsChanged += () => DrawingsChanged?.Invoke();
@@ -231,6 +250,13 @@ public sealed class ChartView : SkiaView
         base.OnPointerMoved(e);
         if (_controller == null) return;
         var p = e.GetPosition(this);
+        var props = e.GetCurrentPoint(this).Properties;
+        bool pressed = props.IsLeftButtonPressed || props.IsMiddleButtonPressed || props.IsRightButtonPressed;
+        if (!pressed && !_controller.HasPending &&
+            !double.IsNaN(_lastMoveX) && Math.Abs(p.X - _lastMoveX) < 0.5 && Math.Abs(p.Y - _lastMoveY) < 0.5)
+            return;
+        _lastMoveX = p.X;
+        _lastMoveY = p.Y;
         var mods = Mods(e.KeyModifiers);
         if (_controller.HasPending) _controller.HoverPending((float)p.X, (float)p.Y, mods);
         _controller.MouseMove((float)p.X, (float)p.Y, mods);
@@ -263,6 +289,8 @@ public sealed class ChartView : SkiaView
     protected override void OnPointerExited(PointerEventArgs e)
     {
         base.OnPointerExited(e);
+        _lastMoveX = double.NaN;
+        _lastMoveY = double.NaN;
         _controller?.Leave();
         InvalidateVisual();
         CrosshairMoved?.Invoke(null, null);
@@ -303,15 +331,18 @@ public sealed class ChartView : SkiaView
     private void UpdateCursor()
     {
         if (_controller == null) return;
-        Cursor = _controller.Cursor switch
+        var c = _controller.Cursor;
+        if (c == _lastCursor) return;
+        _lastCursor = c;
+        Cursor = c switch
         {
-            StdCursor.SizeNS => new Cursor(StandardCursorType.SizeNorthSouth),
-            StdCursor.SizeWE => new Cursor(StandardCursorType.SizeWestEast),
-            StdCursor.SizeAll => new Cursor(StandardCursorType.SizeAll),
-            StdCursor.Hand => new Cursor(StandardCursorType.Hand),
-            StdCursor.Arrow => new Cursor(StandardCursorType.Arrow),
-            StdCursor.IBeam => new Cursor(StandardCursorType.Ibeam),
-            _ => new Cursor(StandardCursorType.Cross),
+            StdCursor.SizeNS => CursorSizeNS,
+            StdCursor.SizeWE => CursorSizeWE,
+            StdCursor.SizeAll => CursorSizeAll,
+            StdCursor.Hand => CursorHand,
+            StdCursor.Arrow => CursorArrow,
+            StdCursor.IBeam => CursorIBeam,
+            _ => CursorCross,
         };
     }
 }

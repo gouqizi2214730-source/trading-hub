@@ -10,6 +10,7 @@ using Xunit;
 namespace TradingHub.Tests;
 
 /// <summary>Fotos del libro de órdenes: muestreo, disco, mapa de calor y el indicador de delta del libro.</summary>
+[Collection("StaticState")]
 public class LiquidityTests
 {
     private static DepthSnapshot Book(DateTime t, long bestBid, decimal bidSize, decimal askSize, int levels = 10)

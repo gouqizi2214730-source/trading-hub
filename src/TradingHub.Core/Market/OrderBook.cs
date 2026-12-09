@@ -55,16 +55,39 @@ public sealed class DepthSnapshot
         return 0;
     }
 
-    /// <summary>Suma de tamaños en el rango [fromTicks, toTicks] (inclusive) de un lado.</summary>
+    /// <summary>Suma de tamaños en el rango [fromTicks, toTicks] (inclusive) de un lado (búsqueda binaria O(log N + K)).</summary>
     public decimal SumRange(BookSide side, long fromTicks, long toTicks)
     {
         if (fromTicks > toTicks) (fromTicks, toTicks) = (toTicks, fromTicks);
-        decimal sum = 0;
         var arr = side == BookSide.Bid ? Bids : Asks;
-        foreach (var l in arr)
+        int n = arr.Length;
+        if (n == 0) return 0;
+        decimal sum = 0;
+        if (side == BookSide.Bid)
         {
-            if (l.PriceTicks >= fromTicks && l.PriceTicks <= toTicks) sum += l.Size;
+            // descending: find first index with PriceTicks <= toTicks
+            int lo = 0, hi = n;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >>> 1;
+                if (arr[mid].PriceTicks > toTicks) lo = mid + 1; else hi = mid;
+            }
+
+            for (int i = lo; i < n && arr[i].PriceTicks >= fromTicks; i++) sum += arr[i].Size;
         }
+        else
+        {
+            // ascending: find first index with PriceTicks >= fromTicks
+            int lo = 0, hi = n;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >>> 1;
+                if (arr[mid].PriceTicks < fromTicks) lo = mid + 1; else hi = mid;
+            }
+
+            for (int i = lo; i < n && arr[i].PriceTicks <= toTicks; i++) sum += arr[i].Size;
+        }
+
         return sum;
     }
 }
@@ -85,6 +108,7 @@ public sealed class OrderBookBuilder
     private readonly SortedDictionary<long, decimal> _bids = new(Comparer<long>.Create((a, b) => b.CompareTo(a)));
     private readonly SortedDictionary<long, decimal> _asks = new();
     private readonly List<BookChange> _pending = new();
+    private readonly List<long> _uncrossScratch = new();
 
     public int BidCount => _bids.Count;
     public int AskCount => _asks.Count;
@@ -117,16 +141,30 @@ public sealed class OrderBookBuilder
     public void Uncross(BookSide aggressorSideUpdated)
     {
         if (_bids.Count == 0 || _asks.Count == 0) return;
-        long bestBid = _bids.Keys.First();
-        long bestAsk = _asks.Keys.First();
+        long bestBid = 0, bestAsk = 0;
+        foreach (var k in _bids.Keys) { bestBid = k; break; }
+        foreach (var k in _asks.Keys) { bestAsk = k; break; }
         if (bestBid < bestAsk) return;
+        _uncrossScratch.Clear();
         if (aggressorSideUpdated == BookSide.Bid)
         {
-            foreach (var k in _asks.Keys.TakeWhile(k => k <= bestBid).ToList()) Set(BookSide.Ask, k, 0);
+            foreach (var k in _asks.Keys)
+            {
+                if (k > bestBid) break;
+                _uncrossScratch.Add(k);
+            }
+
+            for (int i = 0; i < _uncrossScratch.Count; i++) Set(BookSide.Ask, _uncrossScratch[i], 0);
         }
         else
         {
-            foreach (var k in _bids.Keys.TakeWhile(k => k >= bestAsk).ToList()) Set(BookSide.Bid, k, 0);
+            foreach (var k in _bids.Keys)
+            {
+                if (k < bestAsk) break;
+                _uncrossScratch.Add(k);
+            }
+
+            for (int i = 0; i < _uncrossScratch.Count; i++) Set(BookSide.Bid, _uncrossScratch[i], 0);
         }
     }
 

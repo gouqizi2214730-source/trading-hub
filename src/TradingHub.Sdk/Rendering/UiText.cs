@@ -16,15 +16,42 @@ namespace TradingHub.Rendering
         private static readonly ConcurrentDictionary<(string Family, SKFontStyleWeight Weight, int Char), SKTypeface?> Fallbacks = new();
         private static readonly ConcurrentDictionary<(SKTypeface Typeface, float Size, bool Embolden, SKFontEdging Edging), SKFont> Fonts = new();
 
+        /// <summary>Cierto si el texto es puramente numérico / precio / hora / volumen compacto (no requiere traducción ni fallback CJK).</summary>
+        internal static bool IsNumericOrSymbol(string text)
+        {
+            int len = text.Length;
+            if (len == 0) return true;
+            bool hasDigit = false;
+            for (int i = 0; i < len; i++)
+            {
+                char c = text[i];
+                if (c >= '0' && c <= '9') { hasDigit = true; continue; }
+                if (c is '.' or ',' or '-' or '+' or '−' or '%' or ':' or '/' or '$' or ' ' or '·') continue;
+                if (hasDigit && i == len - 1 && c is 'K' or 'M' or 'B' or 'T' or 'k' or 'm' or 'b' or 's' or 't') continue;
+                return false;
+            }
+
+            return hasDigit || (len == 1 && text[0] is 'x' or '×' or '-' or '−' or '+' or '$');
+        }
+
         /// <summary>El texto traducido, o el mismo.</summary>
-        public static string Tr(string text) => Translate is { } t && !string.IsNullOrEmpty(text) && t(text) is { } r ? r : text;
+        public static string Tr(string text)
+        {
+            if (Translate is not { } t || string.IsNullOrEmpty(text) || IsNumericOrSymbol(text)) return text;
+            return t(text) is { } r ? r : text;
+        }
 
         /// <summary>Dibuja <paramref name="text"/> traducido, con una fuente del sistema si la del gráfico no tiene sus letras.</summary>
         public static void DrawUiText(this SKCanvas canvas, string? text, float x, float y, SKFont font, SKPaint paint)
         {
             if (string.IsNullOrEmpty(text)) return;
-            text = Tr(text);
-            canvas.DrawText(text, x, y, FontFor(text, font) ?? font, paint);
+            if (!IsNumericOrSymbol(text))
+            {
+                text = Tr(text);
+                font = FontFor(text, font) ?? font;
+            }
+
+            canvas.DrawText(text, x, y, font, paint);
         }
 
         /// <summary>Ancho de <paramref name="text"/> como lo dibuja <see cref="DrawUiText"/> (traducido y con la fuente que corresponda).</summary>
@@ -40,9 +67,11 @@ namespace TradingHub.Rendering
             var typeface = font.Typeface ?? SKTypeface.Default;
             int missing = FirstMissing(text, typeface);
             if (missing < 0) return null;
+            if (Fallbacks.Count > 512) Fallbacks.Clear();
             var key = (typeface.FamilyName ?? "", (SKFontStyleWeight)typeface.FontWeight, missing);
             var other = Fallbacks.GetOrAdd(key, k => SKFontManager.Default.MatchCharacter(k.Family, k.Weight, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright, null, k.Char));
             if (other == null) return null;
+            if (Fonts.Count > 512) Fonts.Clear();
             return Fonts.GetOrAdd((other, font.Size, font.Embolden, font.Edging), k =>
                 new SKFont(k.Typeface, k.Size) { Edging = k.Edging, Subpixel = font.Subpixel, Hinting = font.Hinting, Embolden = k.Embolden });
         }

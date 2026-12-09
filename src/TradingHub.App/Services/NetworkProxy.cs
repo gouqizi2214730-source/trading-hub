@@ -10,6 +10,13 @@ namespace TradingHub.App.Services;
 public static class NetworkProxy
 {
     public const string System = "sistema", Manual = "manual", None = "ninguno";
+    private static readonly IWebProxy DefaultSystemProxy;
+
+    // constructor estático explícito (desactiva beforefieldinit): captura el proxy original del sistema ANTES de cualquier Apply()
+    static NetworkProxy()
+    {
+        DefaultSystemProxy = HttpClient.DefaultProxy;
+    }
 
     /// <summary>Arma el proxy de una configuración (null = conexión directa).</summary>
     public static IWebProxy? Create(string? mode, string? address)
@@ -21,7 +28,7 @@ public static class NetworkProxy
             case None:
                 return null;
             default:
-                return HttpClient.DefaultProxy;
+                return DefaultSystemProxy;
         }
     }
 
@@ -46,6 +53,7 @@ public static class NetworkProxy
         {
             if (mode == Manual && Normalize(address) is { } url) HttpClient.DefaultProxy = new WebProxy(url) { BypassProxyOnLocal = true };
             else if (mode == None) HttpClient.DefaultProxy = new WebProxy(); // sin dirección = conexión directa
+            else HttpClient.DefaultProxy = DefaultSystemProxy;
         }
         catch
         {

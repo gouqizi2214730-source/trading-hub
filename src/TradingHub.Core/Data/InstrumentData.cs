@@ -12,18 +12,23 @@ namespace TradingHub.Data;
 public sealed class InstrumentData : IMarketDataSink, IDisposable
 {
     private readonly ConcurrentQueue<Trade> _incoming = new();
-    private readonly ConcurrentQueue<BookChange> _depthChanges = new();
-    private volatile DepthSnapshot? _latestDepth;
-    private volatile bool _depthFull;
+    private int _incomingCount;
+    private const int MaxIncomingQueue = 500_000;
+    private readonly object _depthLock = new();
+    private List<BookChange> _depthChanges = new();
+    private DepthSnapshot? _latestDepth;
+    private bool _depthFull;
     private volatile bool _historyMerged;
-    private List<Trade>? _historyToMerge;
+    private TradeStore? _historyToMerge;
     private readonly object _historyLock = new();
     private IDisposable? _subscription;
     private CancellationTokenSource? _cts;
-    private TickRecorder? _recorder;
-    private FeedStatus _status = FeedStatus.Disconnected;
-    private string? _statusMessage;
+    private volatile TickRecorder? _recorder;
+    private volatile FeedStatus _status = FeedStatus.Disconnected;
+    private volatile string? _statusMessage;
     private volatile bool _statusDirty;
+    internal int RefCount;
+    internal long IdleSinceTicks;
 
     public InstrumentData(Instrument instrument, IMarketDataFeed feed)
     {
@@ -43,7 +48,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
     // velas ya armadas por período y paso de precio: cambiar de 1h a 4h y volver no vuelve a recorrer millones de
     // operaciones (se comparten entre los gráficos del mismo instrumento; se tiran si se reemplaza la historia)
     private readonly List<(string Key, long Generation, CandleSeries Series)> _seriesCache = new();
-    private const int MaxCachedSeries = 12;
+    private const int MaxCachedSeries = 6;
     private readonly HashSet<string> _warming = new();
 
     private static string SeriesKey(ChartPeriod period, int priceStep, SessionSettings? session) =>
@@ -239,7 +244,8 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
                 all = new List<Trade>();
             }
 
-            lock (_historyLock) _historyToMerge = all;
+            var prepared = TradeStore.BuildFrom(Instrument, all);
+            lock (_historyLock) _historyToMerge = prepared;
         }, ct);
     }
 
@@ -313,7 +319,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
                 {
                     try
                     {
-                        prefetched[d] = TickFile.Read(TickFile.DayPath(RecordingRoot, Instrument.FeedId, Instrument.Symbol, d));
+                        prefetched[d] = TickFile.ReadRange(TickFile.DayPath(RecordingRoot, Instrument.FeedId, Instrument.Symbol, d), from, to, out _);
                     }
                     catch (IOException)
                     {
@@ -338,7 +344,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
                     List<Trade> read;
                     try
                     {
-                        read = prefetched.TryRemove(day, out var pre) ? pre : TickFile.Read(path);
+                        read = prefetched.TryRemove(day, out var pre) ? pre : TickFile.ReadRange(path, from, to, out _);
                     }
                     catch (OutOfMemoryException) when (count > 0)
                     {
@@ -885,20 +891,39 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
 
     void IMarketDataSink.OnTrades(Instrument instrument, IReadOnlyList<Trade> trades)
     {
-        foreach (var t in trades) _incoming.Enqueue(t);
+        for (int i = 0; i < trades.Count; i++)
+        {
+            _incoming.Enqueue(trades[i]);
+            int n = Interlocked.Increment(ref _incomingCount);
+            if (n > MaxIncomingQueue && _incoming.TryDequeue(out _))
+                Interlocked.Decrement(ref _incomingCount);
+        }
+
         _recorder?.WriteLive(trades);
-        _lastDataAt = DateTime.UtcNow.Ticks;
+        Interlocked.Exchange(ref _lastDataAt, DateTime.UtcNow.Ticks);
         if (trades.Count > 0 && _anchor != null) Volatile.Write(ref _tradedSinceAnchor, 1);
     }
 
     void IMarketDataSink.OnDepth(Instrument instrument, DepthUpdate update)
     {
-        _lastDataAt = DateTime.UtcNow.Ticks;
-        _latestDepth = update.Snapshot;
-        if (update.IsFullRefresh) _depthFull = true;
-        foreach (var c in update.Changes) _depthChanges.Enqueue(c);
-        // evita que la cola crezca sin límite si la UI está trabada
-        while (_depthChanges.Count > 50_000) _depthChanges.TryDequeue(out _);
+        Interlocked.Exchange(ref _lastDataAt, DateTime.UtcNow.Ticks);
+        lock (_depthLock)
+        {
+            _latestDepth = update.Snapshot;
+            if (update.IsFullRefresh) _depthFull = true;
+            if (update.Changes.Count > 0)
+            {
+                const int maxChanges = 50_000;
+                if (_depthChanges.Count + update.Changes.Count > maxChanges)
+                {
+                    int drop = (_depthChanges.Count + update.Changes.Count) - maxChanges;
+                    if (drop >= _depthChanges.Count) _depthChanges.Clear();
+                    else _depthChanges.RemoveRange(0, drop);
+                }
+
+                foreach (var c in update.Changes) _depthChanges.Add(c);
+            }
+        }
     }
 
     void IMarketDataSink.OnStatus(Instrument instrument, FeedStatus status, string? message) => SetStatus(status, message);
@@ -923,7 +948,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
 
         if (!_historyMerged)
         {
-            List<Trade>? hist;
+            TradeStore? hist;
             lock (_historyLock)
             {
                 hist = _historyToMerge;
@@ -932,8 +957,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
 
             if (hist != null)
             {
-                Trades.Clear();
-                foreach (var t in hist) Trades.Add(t);
+                Trades.SwapFrom(hist);
                 // con error de red: la parte que no llegó no cuenta como cargada (el próximo pedido la vuelve a intentar)
                 if (HistoryError != null) HistoryFrom = Trades.Count > 0 && Trades.FirstTime > HistoryFrom ? Trades.FirstTime : HistoryFrom;
                 _historyMerged = true;
@@ -1005,16 +1029,26 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
             DrainIncoming(skipKnown: true, raise: true);
         }
 
-        var depth = _latestDepth;
-        if (depth != null && !ReferenceEquals(depth, Depth))
+        DepthSnapshot? depth = null;
+        List<BookChange>? changes = null;
+        bool full = false;
+        lock (_depthLock)
+        {
+            if (_latestDepth != null && !ReferenceEquals(_latestDepth, Depth))
+            {
+                depth = _latestDepth;
+                changes = _depthChanges;
+                _depthChanges = new List<BookChange>();
+                full = _depthFull;
+                _depthFull = false;
+            }
+        }
+
+        if (depth != null)
         {
             Depth = depth;
-            var changes = new List<BookChange>();
-            while (_depthChanges.TryDequeue(out var c)) changes.Add(c);
-            bool full = _depthFull;
-            _depthFull = false;
             Liquidity.Sample(depth, persist: Feed.IsLive && RecordLive);
-            DepthUpdated?.Invoke(new DepthUpdate { Snapshot = depth, Changes = changes, IsFullRefresh = full });
+            DepthUpdated?.Invoke(new DepthUpdate { Snapshot = depth, Changes = changes!, IsFullRefresh = full });
         }
     }
 
@@ -1026,6 +1060,7 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
         long lastTicks = Trades.Count > 0 ? Trades.GetTimeTicks(Trades.Count - 1) : long.MinValue;
         while (_incoming.TryDequeue(out var t))
         {
+            Interlocked.Decrement(ref _incomingCount);
             // ya estaba: id conocido y no más nuevo que lo último guardado. Si un id raro quedó adelante
             // (archivo dañado), lo nuevo de verdad se reconoce por el tiempo y no se pierde el vivo.
             if (skipKnown && t.Id <= lastId && t.Time.Ticks <= lastTicks) continue;
@@ -1041,16 +1076,23 @@ public sealed class InstrumentData : IMarketDataSink, IDisposable
     public void Dispose() => Stop();
 }
 
-/// <summary>Graba ticks en disco en un hilo aparte (no traba la UI).</summary>
+/// <summary>Graba ticks en disco en un hilo aparte (cola acotada, separado de escrituras históricas).</summary>
 public sealed class TickRecorder : IDisposable
 {
+    private const int FlushBatchTrades = 256;
+    private const long FlushIntervalMs = 1500;
+
     private readonly string _root;
     private readonly Instrument _instrument;
-    private readonly BlockingCollection<Trade> _queue = new(new ConcurrentQueue<Trade>());
+    private readonly BlockingCollection<Trade> _queue = new(new ConcurrentQueue<Trade>(), 250_000);
     private readonly Thread? _thread;
     private readonly FileStream? _lock;
+    private readonly IDisposable? _invalidator;
+    private readonly object _historyTasksLock = new();
+    private readonly List<Task> _historyTasks = new();
     private TickFile.Writer? _writer;
     private DateOnly _day;
+    private volatile bool _disposed;
 
     public TickRecorder(string root, Instrument instrument)
     {
@@ -1059,8 +1101,19 @@ public sealed class TickRecorder : IDisposable
         // un solo proceso graba cada instrumento: si otro Trading Hub ya lo graba, este solo lee
         _lock = TickFile.TryLock(root, instrument.FeedId, instrument.Symbol);
         if (_lock == null) return;
+        _invalidator = TickFile.RegisterWriterInvalidator(instrument.FeedId, instrument.Symbol, InvalidateWriter);
         _thread = new Thread(Run) { IsBackground = true, Name = "recorder-" + instrument.Symbol };
         _thread.Start();
+    }
+
+    private void InvalidateWriter(DateOnly? day)
+    {
+        // Invoked under TickFile.SymbolGate(_instrument.FeedId, _instrument.Symbol)
+        if (_writer != null && (day == null || day.Value == _day))
+        {
+            _writer.Dispose();
+            _writer = null;
+        }
     }
 
     /// <summary>False si otro proceso ya graba este instrumento (no se escribe nada).</summary>
@@ -1068,32 +1121,99 @@ public sealed class TickRecorder : IDisposable
 
     public void WriteLive(IReadOnlyList<Trade> trades)
     {
-        if (_lock == null) return;
-        foreach (var t in trades) _queue.TryAdd(t);
+        if (_lock == null || _disposed || _queue.IsAddingCompleted) return;
+        try
+        {
+            for (int i = 0; i < trades.Count; i++) _queue.TryAdd(trades[i]);
+        }
+        catch (InvalidOperationException) { /* stopped or disposed concurrently */ }
     }
 
+    /// <summary>
+    /// Persiste historia descargada separada del flujo en vivo: cada día se ordena/deduplica y se fusiona
+    /// atómicamente mediante <see cref="HistoricalData.WriteDay"/> bajo la compuerta del símbolo (sin desordenar el vivo).
+    /// </summary>
     public void WriteHistory(IReadOnlyList<Trade> trades)
     {
-        if (_lock == null) return;
-        foreach (var t in trades) _queue.TryAdd(t);
+        if (_lock == null || _disposed || trades.Count == 0) return;
+        var byDay = new Dictionary<DateOnly, List<Trade>>();
+        for (int i = 0; i < trades.Count; i++)
+        {
+            var t = trades[i];
+            if (t.Id <= 0) continue; // no grabar sintéticos/compactos en .vtk
+            var d = DateOnly.FromDateTime(t.Time);
+            if (!byDay.TryGetValue(d, out var list)) byDay[d] = list = new List<Trade>();
+            list.Add(t);
+        }
+
+        if (byDay.Count == 0) return;
+        var root = _root;
+        var inst = _instrument;
+        Task task = Task.Run(() =>
+        {
+            foreach (var (day, list) in byDay)
+            {
+                if (_disposed) break;
+                try
+                {
+                    HistoricalData.WriteDay(root, inst, day, list, replace: false);
+                }
+                catch
+                {
+                    // mejor esfuerzo: el archivo en vivo de hoy sigue intacto
+                }
+            }
+        });
+
+        lock (_historyTasksLock)
+        {
+            _historyTasks.RemoveAll(static t => t.IsCompleted);
+            if (!_disposed) _historyTasks.Add(task);
+        }
     }
 
     private void Run()
     {
         try
         {
-            foreach (var t in _queue.GetConsumingEnumerable())
+            var gate = TickFile.SymbolGate(_instrument.FeedId, _instrument.Symbol);
+            long lastFlush = Environment.TickCount64;
+            while (!_queue.IsCompleted)
             {
-                var day = DateOnly.FromDateTime(t.Time);
-                if (_writer == null || day != _day)
+                if (_queue.TryTake(out var t, 1000))
                 {
-                    _writer?.Dispose();
-                    _day = day;
-                    _writer = new TickFile.Writer(TickFile.DayPath(_root, _instrument.FeedId, _instrument.Symbol, day), _instrument);
-                }
+                    var day = DateOnly.FromDateTime(t.Time);
+                    lock (gate)
+                    {
+                        if (_writer == null || day != _day)
+                        {
+                            _writer?.Dispose();
+                            _day = day;
+                            _writer = new TickFile.Writer(TickFile.DayPath(_root, _instrument.FeedId, _instrument.Symbol, day), _instrument);
+                            lastFlush = Environment.TickCount64;
+                        }
 
-                _writer.Write(t);
-                if (_queue.Count == 0) _writer.Flush();
+                        _writer.Write(t);
+                        long now = Environment.TickCount64;
+                        if (_writer.PendingCount >= FlushBatchTrades || (_queue.Count == 0 && now - lastFlush >= FlushIntervalMs))
+                        {
+                            _writer.Flush();
+                            lastFlush = now;
+                        }
+                    }
+                }
+                else
+                {
+                    // inactivo: volcar el bloque acumulado sin fragmentar tick a tick
+                    lock (gate)
+                    {
+                        if (_writer != null && _writer.PendingCount > 0)
+                        {
+                            _writer.Flush();
+                            lastFlush = Environment.TickCount64;
+                        }
+                    }
+                }
             }
         }
         catch (InvalidOperationException)
@@ -1101,22 +1221,46 @@ public sealed class TickRecorder : IDisposable
         }
         finally
         {
-            _writer?.Dispose();
+            lock (TickFile.SymbolGate(_instrument.FeedId, _instrument.Symbol))
+            {
+                _writer?.Dispose();
+                _writer = null;
+            }
         }
     }
 
     public void Dispose()
     {
+        _disposed = true;
         _queue.CompleteAdding();
-        _thread?.Join(2000);
+        _thread?.Join(5000);
+        _invalidator?.Dispose();
+        Task[] pending;
+        lock (_historyTasksLock) pending = _historyTasks.Where(static t => !t.IsCompleted).ToArray();
+        if (pending.Length > 0)
+        {
+            try { Task.WaitAll(pending, 5000); }
+            catch { /* mejor esfuerzo antes de soltar .grabando.lock */ }
+        }
+
         _lock?.Dispose();
     }
 }
 
-/// <summary>Administra los <see cref="InstrumentData"/> abiertos (uno por feed+símbolo).</summary>
+/// <summary>Administra los <see cref="InstrumentData"/> abiertos (uno por feed+símbolo) con conteo de referencias y expulsión por inactividad.</summary>
 public sealed class MarketDataHub : IDisposable
 {
-    private readonly Dictionary<string, InstrumentData> _items = new();
+    private readonly ConcurrentDictionary<string, InstrumentData> _items = new(StringComparer.Ordinal);
+    private readonly object _lifecycleLock = new();
+
+    /// <summary>Tiempo que un instrumento sin gráficos/consumidores queda tibio en caché antes de cerrarse y liberar RAM/hilos.</summary>
+    public TimeSpan IdleTtl { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Predicado opcional para proteger instrumentos con posiciones/órdenes o estrategias activas de la expulsión.</summary>
+    public Func<InstrumentData, bool>? CanEvict { get; set; }
+
+    /// <summary>Se dispara cuando un instrumento inactivo es expulsado del hub.</summary>
+    public event Action<InstrumentData>? Evicted;
 
     public string? RecordingRoot { get; set; }
 
@@ -1150,24 +1294,84 @@ public sealed class MarketDataHub : IDisposable
     /// <summary>Si los instrumentos nuevos graban el vivo.</summary>
     public bool RecordLive { get; set; } = true;
 
-    public IReadOnlyCollection<InstrumentData> Items => _items.Values;
+    public IReadOnlyCollection<InstrumentData> Items => _items.Values.ToArray();
 
     public InstrumentData GetOrStart(IMarketDataFeed feed, Instrument instrument, TimeSpan history)
     {
-        if (_items.TryGetValue(instrument.Key, out var d)) return d;
-        // ticks del exchange para lo reciente; lo más viejo se completa con velas (rápido aunque sean años). La ventana no
-        // depende de cuánto se cargó al abrir: si después se pide más historia (más días, o arrastrando hacia atrás), lo
-        // que cae dentro de la ventana también llega con sus operaciones y se ve con footprint
-        var window = MaxTickWindow < TimeSpan.FromHours(2) ? TimeSpan.FromHours(2) : MaxTickWindow;
-        d = new InstrumentData(instrument, feed) { RecordingRoot = RecordingRoot, CompactRoot = CompactRoot, CompactMinutes = CompactMinutes, RecordLive = RecordLive, TickWindow = window };
-        _items[instrument.Key] = d;
-        d.Start(feed.Now - history);
-        return d;
+        lock (_lifecycleLock)
+        {
+            if (_items.TryGetValue(instrument.Key, out var existing))
+            {
+                Interlocked.Increment(ref existing.RefCount);
+                Interlocked.Exchange(ref existing.IdleSinceTicks, 0);
+                return existing;
+            }
+
+            var window = MaxTickWindow < TimeSpan.FromHours(2) ? TimeSpan.FromHours(2) : MaxTickWindow;
+            var created = new InstrumentData(instrument, feed) { RecordingRoot = RecordingRoot, CompactRoot = CompactRoot, CompactMinutes = CompactMinutes, RecordLive = RecordLive, TickWindow = window };
+            created.RefCount = 1;
+            _items[instrument.Key] = created;
+            created.Start(feed.Now - history);
+            return created;
+        }
     }
 
     public void Release(InstrumentData data)
     {
-        // los datos se mantienen mientras la app esté abierta (cambiar de gráfico es instantáneo)
+        lock (_lifecycleLock)
+        {
+            int after = Interlocked.Decrement(ref data.RefCount);
+            if (after <= 0)
+            {
+                Interlocked.Exchange(ref data.RefCount, 0);
+                Interlocked.Exchange(ref data.IdleSinceTicks, DateTime.UtcNow.Ticks);
+            }
+        }
+    }
+
+    /// <summary>Cierra instrumentos sin consumidores tras <see cref="IdleTtl"/> liberando WebSockets, hilos de grabación y RAM.</summary>
+    public int EvictIdle(TimeSpan? ttlOverride = null)
+    {
+        var ttl = ttlOverride ?? IdleTtl;
+        if (ttl < TimeSpan.Zero) return 0;
+        long cutoff = DateTime.UtcNow.Ticks - ttl.Ticks;
+        var toDispose = new List<InstrumentData>();
+        var canEvict = CanEvict;
+        lock (_lifecycleLock)
+        {
+            foreach (var kv in _items)
+            {
+                var d = kv.Value;
+                if (Volatile.Read(ref d.RefCount) > 0) continue;
+                if (canEvict != null && !canEvict(d)) continue;
+                long idleSince = Interlocked.Read(ref d.IdleSinceTicks);
+                if (idleSince > 0 && idleSince <= cutoff && _items.TryRemove(kv.Key, out var removed))
+                    toDispose.Add(removed);
+            }
+        }
+
+        foreach (var d in toDispose)
+        {
+            try { Evicted?.Invoke(d); } catch { }
+            try { d.Dispose(); } catch { }
+        }
+
+        return toDispose.Count;
+    }
+
+    /// <summary>Aplica el presupuesto global de RAM de liquidez entre todos los instrumentos abiertos.</summary>
+    public void EnforceGlobalMemoryBudget()
+    {
+        long globalCap = LiquidityHistory.GlobalMaxMemoryBytes;
+        if (globalCap <= 0) return;
+        var all = _items.Values.ToArray();
+        if (all.Length == 0) return;
+        long total = 0;
+        for (int i = 0; i < all.Length; i++) total += all[i].Liquidity.EstimatedMemoryBytes;
+        if (total <= globalCap) return;
+        long perInstrument = Math.Max(8L << 20, globalCap / all.Length);
+        for (int i = 0; i < all.Length; i++)
+            all[i].Liquidity.TrimToBudget(perInstrument);
     }
 
     public void PumpAll()

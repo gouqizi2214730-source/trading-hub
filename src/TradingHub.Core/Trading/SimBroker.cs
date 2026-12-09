@@ -14,7 +14,7 @@ namespace TradingHub.Trading;
 /// </summary>
 public sealed class SimBroker : TradingManager, ITradingAccount, IDisposable
 {
-    private readonly InstrumentData _data;
+    private InstrumentData _data;
     private readonly List<Order> _orders = new();
     private readonly List<MyTrade> _myTrades = new();
     private readonly Dictionary<long, decimal> _queueAhead = new();
@@ -42,6 +42,16 @@ public sealed class SimBroker : TradingManager, ITradingAccount, IDisposable
         };
         Position = new Position { Security = Security, Portfolio = portfolio };
         data.TradesAppended += OnTrades;
+    }
+
+    public InstrumentData Data => _data;
+
+    public void Rebind(InstrumentData data)
+    {
+        if (ReferenceEquals(_data, data)) return;
+        _data.TradesAppended -= OnTrades;
+        _data = data;
+        _data.TradesAppended += OnTrades;
     }
 
     public Instrument Instrument => _data.Instrument;
@@ -289,7 +299,11 @@ public sealed class SimBroker : TradingManager, ITradingAccount, IDisposable
             qty = Math.Min(qty, Math.Abs(open));
         }
 
+        decimal prevFilled = o.Filled;
         o.Unfilled -= qty;
+        decimal newFilled = o.Filled;
+        if (newFilled > 0)
+            o.AverageFillPrice = (o.AverageFillPrice * prevFilled + price * qty) / newFilled;
         if (o.Unfilled <= 0)
         {
             o.State = OrderStates.Done;
@@ -301,6 +315,7 @@ public sealed class SimBroker : TradingManager, ITradingAccount, IDisposable
         var pos = Position!;
         decimal signed = o.Direction == OrderDirections.Buy ? qty : -qty;
         decimal commission = qty * CommissionPerUnit + qty * price * Instrument.PointValue * CommissionRate;
+        o.Commission += commission;
         decimal realized = 0;
 
         decimal before = pos.Volume;

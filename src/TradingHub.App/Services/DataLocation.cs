@@ -13,7 +13,7 @@ namespace TradingHub.App.Services;
 public static class DataLocation
 {
     private const string FileName = "carpeta-datos.json";
-    private static readonly string[] Folders = { "Ticks", "Klines", "TicksCompact", "IndicatorCache", "Liquidez" };
+    private static readonly string[] Folders = { "Ticks", "Klines", "TicksCompact", "IndicatorCache", "Liquidez", "Derivados", "Options" };
 
     private sealed class Config
     {
@@ -45,15 +45,7 @@ public static class DataLocation
         get
         {
             if (_config != null) return _config;
-            try
-            {
-                _config = File.Exists(ConfigPath) ? JsonSerializer.Deserialize<Config>(File.ReadAllText(ConfigPath)) ?? new Config() : new Config();
-            }
-            catch
-            {
-                _config = new Config();
-            }
-
+            _config = TradingHub.Common.AtomicFile.TryReadWithBackup(ConfigPath, static txt => JsonSerializer.Deserialize<Config>(txt)) ?? new Config();
             return _config;
         }
     }
@@ -69,8 +61,7 @@ public static class DataLocation
 
     private static void Save(Config c)
     {
-        Directory.CreateDirectory(AppPaths.Root);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(c, new JsonSerializerOptions { WriteIndented = true }));
+        TradingHub.Common.AtomicFile.WriteAllText(ConfigPath, JsonSerializer.Serialize(c, new JsonSerializerOptions { WriteIndented = true }), keepBackup: true);
         _config = c;
     }
 

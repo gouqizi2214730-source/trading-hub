@@ -62,14 +62,13 @@ public static class BookChanges
         return (Math.Min(a.BestAsk, b.BestAsk), Math.Min(hiA, hiB));
     }
 
-    private static Dictionary<long, double> Side(DepthSample s, bool bid)
+    private static void FillSide(DepthSample s, bool bid, Dictionary<long, double> d)
     {
-        var d = new Dictionary<long, double>(bid ? s.BidOffsets.Length : s.AskOffsets.Length);
+        d.Clear();
         if (bid)
             for (int i = 0; i < s.BidOffsets.Length; i++) d[s.BidPrice(i)] = s.BidSizes[i];
         else
             for (int i = 0; i < s.AskOffsets.Length; i++) d[s.AskPrice(i)] = s.AskSizes[i];
-        return d;
     }
 
     /// <summary>
@@ -93,20 +92,30 @@ public static class BookChanges
         }
 
         var prev = previous;
-        Dictionary<long, double>? pb = prev == null ? null : Side(prev, true), pa = prev == null ? null : Side(prev, false);
-        foreach (var cur in samples)
+        var pb = new Dictionary<long, double>(previous?.BidOffsets.Length ?? 64);
+        var pa = new Dictionary<long, double>(previous?.AskOffsets.Length ?? 64);
+        var cb = new Dictionary<long, double>(64);
+        var ca = new Dictionary<long, double>(64);
+        if (prev != null)
         {
-            var cb = Side(cur, true);
-            var ca = Side(cur, false);
+            FillSide(prev, true, pb);
+            FillSide(prev, false, pa);
+        }
+
+        for (int idx = 0; idx < samples.Count; idx++)
+        {
+            var cur = samples[idx];
+            FillSide(cur, true, cb);
+            FillSide(cur, false, ca);
             if (prev != null && prev.Bucket == cur.Bucket)
             {
-                Compare(prev, cur, pb!, cb, true, removedBid, At);
-                Compare(prev, cur, pa!, ca, false, removedAsk, At);
+                Compare(prev, cur, pb, cb, true, removedBid, At);
+                Compare(prev, cur, pa, ca, false, removedAsk, At);
             }
 
             prev = cur;
-            pb = cb;
-            pa = ca;
+            (pb, cb) = (cb, pb);
+            (pa, ca) = (ca, pa);
         }
 
         // lo sacado: lo operado a ese precio primero, el resto se retiró sin operarse
@@ -168,10 +177,15 @@ public static class BookChanges
         if (open != null)
             foreach (var o in open.Where(o => o.Open)) live[(o.IsBid, o.Price)] = o;
         DepthSample? prev = null;
-        foreach (var s in samples)
+        var seen = new HashSet<(bool, long)>();
+        var born = new List<LargeOrder>();
+        var goneKeys = new List<((bool, long) Key, LargeOrder Order)>();
+        for (int idx = 0; idx < samples.Count; idx++)
         {
-            var seen = new HashSet<(bool, long)>();
-            var born = new List<LargeOrder>();
+            var s = samples[idx];
+            seen.Clear();
+            born.Clear();
+            goneKeys.Clear();
             for (int side = 0; side < 2; side++)
             {
                 bool bid = side == 0;
@@ -198,10 +212,13 @@ public static class BookChanges
                 }
             }
 
+            foreach (var kv in live)
+                if (!seen.Contains(kv.Key)) goneKeys.Add((kv.Key, kv.Value));
+
             // las que ya no están: operadas, retiradas o corridas
-            foreach (var (key, o) in live.ToList())
+            for (int g = 0; g < goneKeys.Count; g++)
             {
-                if (seen.Contains(key)) continue;
+                var (key, o) = goneKeys[g];
                 // fuera de lo que muestra la foto (el precio se alejó): no se sabe, se cierra sin juzgar
                 bool visible = key.Item1
                     ? s.BidOffsets.Length > 0 && key.Item2 >= s.BestBid - s.BidOffsets[^1] && key.Item2 <= Math.Max(s.BestBid, prev?.BestBid ?? s.BestBid)
@@ -213,9 +230,19 @@ public static class BookChanges
                 o.Filled = tradedAt(o.Price, o.From, s.Time);
                 if (o.Filled >= o.Size * 0.5) continue; // se operó
                 o.Pulled = true;
-                var twin = born.FirstOrDefault(b => b.IsBid == o.IsBid && Math.Abs(b.Price - o.Price) <= maxMoveTicks && b.Price != o.Price
-                                                    && b.Size >= o.Size * 0.7 && b.Size <= o.Size * 1.3
-                                                    && (prev == null || (o.IsBid ? Math.Sign(b.Price - o.Price) == Math.Sign(s.BestBid - prev.BestBid) : Math.Sign(b.Price - o.Price) == Math.Sign(s.BestAsk - prev.BestAsk))));
+                LargeOrder? twin = null;
+                for (int bi = 0; bi < born.Count; bi++)
+                {
+                    var b = born[bi];
+                    if (b.IsBid == o.IsBid && Math.Abs(b.Price - o.Price) <= maxMoveTicks && b.Price != o.Price
+                        && b.Size >= o.Size * 0.7 && b.Size <= o.Size * 1.3
+                        && (prev == null || (o.IsBid ? Math.Sign(b.Price - o.Price) == Math.Sign(s.BestBid - prev.BestBid) : Math.Sign(b.Price - o.Price) == Math.Sign(s.BestAsk - prev.BestAsk))))
+                    {
+                        twin = b;
+                        break;
+                    }
+                }
+
                 if (twin != null) o.MovedTo = twin.Price;
             }
 

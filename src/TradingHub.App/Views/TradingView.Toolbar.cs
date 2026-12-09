@@ -104,7 +104,8 @@ public sealed partial class TradingView
             const float scale = 2;
             using var surface = SKSurface.Create(new SKImageInfo((int)(w * scale), (int)(h * scale)));
             surface.Canvas.Scale(scale);
-            new ChartRenderer().Render(surface.Canvas, chart.Model, w, h, new ChartRenderState());
+            using var renderer = new ChartRenderer();
+            renderer.Render(surface.Canvas, chart.Model, w, h, new ChartRenderState());
             using var img = surface.Snapshot();
             using var png = img.Encode(SKEncodedImageFormat.Png, 95);
             string pictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);

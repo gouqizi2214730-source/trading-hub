@@ -61,18 +61,7 @@ public sealed class MainWindow : Window
         svc.Live.Trading = () => Trading;
         svc.Live.Notice += text => Dispatcher.UIThread.Post(() => SetStatus(text));
         svc.Klines.Start();
-        // servidor local (Workbench y API de datos): en segundo plano, no demora la apertura
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await svc.Workbench.StartAsync();
-            }
-            catch (Exception ex)
-            {
-                Dispatcher.UIThread.Post(() => SetStatus("El servidor local de KVP no arrancó: " + ex.Message));
-            }
-        });
+        // el servidor local del Workbench arranca bajo demanda al abrir la sección Workbench o sus ventanas
         TradingHub.App.Services.Workbench.WorkbenchServer.UpdateRequested = async () =>
         {
             var r = await UpdateUi.CheckAsync(svc.Settings);
@@ -126,7 +115,7 @@ public sealed class MainWindow : Window
                 : $"Error compilando indicadores propios: {r.Diagnostics.FirstOrDefault(d => d.Severity == "error")}");
             if (r.Success) Dispatcher.UIThread.Post(SwapRecompiledIndicators);
         };
-        _svc.Scripts.CompileAll();
+        _ = _svc.Scripts.CompileAllAsync();
 
         Log.Entry += e =>
         {
@@ -200,6 +189,7 @@ public sealed class MainWindow : Window
             }
 
             Trading.CloseFloating();
+            Views.WorkbenchWindows.CloseAll();
         };
     }
 
@@ -635,6 +625,12 @@ public sealed class MainWindow : Window
                 if (_liveSaveTick % 4 == 0) _svc.Live.Tick();
                 if (_liveSaveTick % 20 == 0) // cada ~5 s: modo sin dormir según lo que esté corriendo
                     _svc.Sleep.Update(_svc.Settings.KeepAwake, _svc.Settings.KeepAwakeLidClosed, _svc.Settings.LidClosedOnlyOnPower, _svc.AwakeReason());
+                if (_liveSaveTick % 120 == 0) // cada ~30 s: liberar instrumentos inactivos, presupuestos globales y sidecar ocioso
+                {
+                    _svc.Hub.EvictIdle();
+                    _svc.Hub.EnforceGlobalMemoryBudget();
+                    _svc.ActiveWorkbench?.Sidecar.ReclaimIfIdle();
+                }
                 foreach (var p in _pages.Values.OfType<IPage>()) p.OnTimer();
             }
         }

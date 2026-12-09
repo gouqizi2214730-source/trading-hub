@@ -102,16 +102,23 @@ public sealed class NakedPocEngine
         if (ResultCache.TryGet(Bucket, key, out var bytes)) _day = ReadDay(bytes);
         else if (_barLength <= TimeSpan.FromDays(1))
         {
-            // el día se arma con los niveles de cada vela (en gráficos diarios o mayores, cada vela ya es un día o más)
+            // el día se arma con los niveles de cada vela usando VisitTickLevels sin asignar PriceVolumeInfo ni SortedDictionary
             _day = new Dictionary<decimal, decimal>();
+            decimal unit = _owner.InstrumentInfo is { InstrumentTickSize: > 0 } ii ? ii.InstrumentTickSize
+                : _owner.InstrumentInfo is { TickSize: > 0 } i2 ? i2.TickSize : 0.01m;
+            var dayByTick = new Dictionary<long, decimal>(256);
             for (int b = _dayStart; b < bar; b++)
-                foreach (var l in _owner.GetTickLevels(b))
+            {
+                _owner.VisitTickLevels(b, (tickIdx, bid, ask, between) =>
                 {
-                    if (l.Volume <= 0) continue;
-                    _day.TryGetValue(l.Price, out var v);
-                    _day[l.Price] = v + l.Volume;
-                }
+                    decimal vol = bid + ask + between;
+                    if (vol <= 0) return;
+                    dayByTick.TryGetValue(tickIdx, out var v);
+                    dayByTick[tickIdx] = v + vol;
+                });
+            }
 
+            foreach (var (tk, v) in dayByTick) _day[tk * unit] = v;
             if (_day.Count > 0) ResultCache.Put(Bucket, key, WriteDay(_day));
         }
 
@@ -275,6 +282,8 @@ public class VpNakedPoc : VpIndicator
         return string.Join(" ", parts);
     }
 
+    private static readonly VpPeriod[] RenderPeriods = { VpPeriod.Day, VpPeriod.Week, VpPeriod.Month, VpPeriod.Year };
+
     public static void Render(VpIndicator owner, RenderContext ctx, NakedPocEngine engine, Color[] colors, bool showTouched, int width, LineDashStyle style,
         bool labelPeriod, bool labelDate, bool labelPrice, int maxPerPeriod)
     {
@@ -287,8 +296,8 @@ public class VpNakedPoc : VpIndicator
         for (int i = engine.Levels.Count - 1; i >= 0; i--)
         {
             var lv = engine.Levels[i];
-            int k = Array.IndexOf(new[] { VpPeriod.Day, VpPeriod.Week, VpPeriod.Month, VpPeriod.Year }, lv.Period);
-            if (!engine.Enabled[k] || (lv.Touched && !showTouched)) continue;
+            int k = Array.IndexOf(RenderPeriods, lv.Period);
+            if (k < 0 || !engine.Enabled[k] || (lv.Touched && !showTouched)) continue;
             if (shown[k] >= maxPerPeriod) continue;
             shown[k]++;
             int x0 = info.GetXByBar(Math.Min(lv.EndBar + 1, last), true);
@@ -310,7 +319,7 @@ public class VpNakedPoc : VpIndicator
     /// <summary>Los POC vírgenes que se ven (los mismos que dibuja), para poner alertas sobre ellos.</summary>
     public static IEnumerable<IndicatorLevel> Levels(VpIndicator owner, NakedPocEngine engine, bool showTouched, int maxPerPeriod)
     {
-        var periods = new[] { VpPeriod.Day, VpPeriod.Week, VpPeriod.Month, VpPeriod.Year };
+        var periods = RenderPeriods;
         var shown = new int[4];
         int last = Math.Max(0, owner.CurrentBar - 1);
         for (int i = engine.Levels.Count - 1; i >= 0; i--)

@@ -46,10 +46,24 @@ public sealed class StrategyCatalog
     public void Refresh()
     {
         var existing = Files.ToDictionary(f => f.Path);
+        var current = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         Files.Clear();
         var extra = Enumerable.Empty<string>();
         foreach (var path in Directory.EnumerateFiles(AppPaths.Strategies, "*.cs").Concat(extra).OrderBy(p => p))
+        {
+            current.Add(path);
             Files.Add(existing.TryGetValue(path, out var f) ? f : new StrategyFile { Path = path });
+        }
+
+        foreach (var (path, old) in existing)
+        {
+            if (!current.Contains(path))
+            {
+                old.Type = null;
+                old.LastCompile?.Unload();
+            }
+        }
+
         Changed?.Invoke();
     }
 
@@ -58,6 +72,7 @@ public sealed class StrategyCatalog
     {
         var stamp = File.GetLastWriteTimeUtc(file.Path);
         if (!force && file.LastCompile != null && stamp == file.CompiledFileTime) return file.LastCompile;
+        var prev = file.LastCompile;
         var res = _compiler.Compile(new[] { file.Path }, "Estrategia_" + file.FileName);
         file.LastCompile = res;
         file.CompiledFileTime = stamp;
@@ -67,6 +82,7 @@ public sealed class StrategyCatalog
             file.Type = types.FirstOrDefault();
             if (file.Type == null)
             {
+                res.Unload();
                 var diag = new ScriptDiagnostic(file.Path, 1, 1, "error", "TH01", "El archivo no tiene ninguna clase pública que herede de Strategy con un constructor sin parámetros.");
                 file.LastCompile = new ScriptCompileResult { Success = false, Diagnostics = res.Diagnostics.Append(diag).ToList(), Elapsed = res.Elapsed };
             }
@@ -76,6 +92,7 @@ public sealed class StrategyCatalog
             file.Type = null;
         }
 
+        if (prev != null && !ReferenceEquals(prev, file.LastCompile)) prev.Unload();
         Changed?.Invoke();
         return file.LastCompile;
     }
@@ -95,6 +112,8 @@ public sealed class StrategyCatalog
 
     public void Delete(StrategyFile file)
     {
+        file.Type = null;
+        file.LastCompile?.Unload();
         if (File.Exists(file.Path)) File.Delete(file.Path);
         Refresh();
     }

@@ -1,5 +1,7 @@
 using System.ComponentModel.DataAnnotations;
+using SkiaSharp;
 using TradingHub.Indicators;
+using TradingHub.Rendering.Context;
 
 namespace TradingHub.Charting;
 
@@ -147,9 +149,10 @@ public static class ChartAlertEngine
         int n = hash > 0 && int.TryParse(key[(hash + 1)..], out var k) ? k : 0;
         foreach (var s in model.Indicators)
         {
-            var name = s.Indicator.GetType().FullName;
+            var type = s.Indicator.GetType();
+            var name = type.FullName;
             // un indicador editado reemplaza al original con otro tipo: cuenta como el mismo
-            var replaced = s.Indicator.GetType().GetCustomAttributes(typeof(ReplacesIndicatorAttribute), false).OfType<ReplacesIndicatorAttribute>().FirstOrDefault()?.FullName;
+            var replaced = Indicator.ReplacedIndicatorOf(type);
             if (name != t && replaced != t) continue;
             if (n-- == 0) return s;
         }
@@ -157,9 +160,70 @@ public static class ChartAlertEngine
         return null;
     }
 
+    /// <summary>Asegura que las líneas dibujadas por indicadores custom del panel de precio estén capturadas bajo demanda.</summary>
+    internal static void EnsureDrawnLinesCaptured(ChartModel model)
+    {
+        var layout = model.LastLayout;
+        if (layout == null) return;
+        var panel = layout.Main;
+        long ver = model.StaticRenderVersion;
+        bool needed = false;
+        for (int i = 0; i < model.Indicators.Count; i++)
+        {
+            var s = model.Indicators[i];
+            if (s.Panel == null && s.Visible && s.Indicator.EnableCustomDrawing && s.Indicator.SubscribedLayouts != DrawingLayouts.None && s.CapturedStaticVersion != ver)
+            {
+                needed = true;
+                break;
+            }
+        }
+
+        if (!needed) return;
+        using var rec = new SKPictureRecorder();
+        var dummy = rec.BeginRecording(layout.Bounds);
+        var clipRect = new SKRect(panel.Rect.Left, panel.Rect.Top, layout.PriceAxis.Right, panel.Rect.Bottom);
+        using var ctx = new RenderContext(dummy, new System.Drawing.Rectangle(0, 0, (int)layout.Bounds.Width, (int)layout.Bounds.Height));
+        foreach (var slot in model.Indicators)
+        {
+            var ind = slot.Indicator;
+            if (slot.Panel != null || !slot.Visible || !ind.EnableCustomDrawing || ind.SubscribedLayouts == DrawingLayouts.None) continue;
+            if (slot.CapturedStaticVersion == ver) continue;
+            var capture = new DrawnLineCapture(model, layout, panel);
+            dummy.Save();
+            dummy.ClipRect(clipRect);
+            ctx.Reset(dummy, new System.Drawing.Rectangle(0, 0, (int)layout.Bounds.Width, (int)layout.Bounds.Height));
+            ctx.LineRecorder = capture.Line;
+            ctx.TextRecorder = capture.Text;
+            panel.YRecorder = capture.Convert;
+            try
+            {
+                if ((ind.SubscribedLayouts & DrawingLayouts.Historical) != 0) ind.HostRender(ctx, DrawingLayouts.Historical);
+                if ((ind.SubscribedLayouts & DrawingLayouts.LatestBar) != 0) ind.HostRender(ctx, DrawingLayouts.LatestBar);
+                if ((ind.SubscribedLayouts & DrawingLayouts.Final) != 0) ind.HostRender(ctx, DrawingLayouts.Final);
+                ctx.ResetClip();
+                slot.DrawnLines = capture.Finish();
+                slot.DrawnGeneration++;
+                slot.CapturedStaticVersion = ver;
+            }
+            catch
+            {
+                slot.DrawnLines = Array.Empty<DrawnLine>();
+                slot.CapturedStaticVersion = ver;
+            }
+            finally
+            {
+                ctx.LineRecorder = null;
+                ctx.TextRecorder = null;
+                panel.YRecorder = null;
+                dummy.Restore();
+            }
+        }
+    }
+
     /// <summary>Las líneas de los indicadores del gráfico que se pueden alertar: (operando, nombre).</summary>
     public static List<AlertOperand> Lines(ChartModel model)
     {
+        EnsureDrawnLinesCaptured(model);
         var res = new List<AlertOperand>();
         foreach (var slot in model.Indicators)
         {
@@ -259,6 +323,7 @@ public static class ChartAlertEngine
     /// <summary>La línea de indicador más cercana al punto (x, y) del gráfico, a menos de <paramref name="tolerance"/> píxeles.</summary>
     public static AlertOperand? LineAt(ChartModel model, float x, float y, float tolerance = 7)
     {
+        EnsureDrawnLinesCaptured(model);
         var layout = model.LastLayout;
         var panel = layout?.PanelAt(y);
         if (layout == null || panel == null) return null;

@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using TradingHub.Market;
 
 namespace TradingHub.Data;
@@ -41,8 +42,8 @@ public sealed class DepthSample
     public long BidPrice(int i) => BestBid - BidOffsets[i];
     public long AskPrice(int i) => BestAsk + AskOffsets[i];
 
-    /// <summary>Bytes aproximados que ocupa esta muestra en memoria RAM.</summary>
-    public long EstimatedBytes => 64L + (BidOffsets.Length + AskOffsets.Length) * 8L;
+    /// <summary>Bytes aproximados que ocupa esta muestra en memoria RAM (incluyendo encabezados de arreglos).</summary>
+    public long EstimatedBytes => 128L + (BidOffsets.Length + AskOffsets.Length) * 8L;
 
     /// <summary>Liquidez total de cada lado hasta <paramref name="withinTicks"/> ticks del mejor precio.</summary>
     public (double Bid, double Ask) Within(int withinTicks)
@@ -60,7 +61,7 @@ public sealed class DepthSample
 /// Historia del libro de órdenes de un instrumento: arquitectura de dos niveles (alta resolución reciente +
 /// compactación en bloques de resumen para historia más antigua) y presupuesto máximo de memoria (MaxMemoryBytes).
 /// </summary>
-public sealed class LiquidityHistory
+public sealed class LiquidityHistory : IDisposable
 {
     /// <summary>Carpeta raíz ({raíz}/Liquidez/{feed}/{símbolo}/{día}.liq); null = no se guarda en disco.</summary>
     public static string? Root { get; set; }
@@ -106,14 +107,27 @@ public sealed class LiquidityHistory
             ? 256L * 1024 * 1024
             : 64L * 1024 * 1024;
 
+    /// <summary>Presupuesto global combinado entre todos los instrumentos abiertos (evita N gráficos × 1 GiB).</summary>
+    public static long GlobalMaxMemoryBytes { get; set; } = DetectedRamGiB >= 48
+        ? 4L * 1024 * 1024 * 1024
+        : DetectedRamGiB >= 24
+            ? 1024L * 1024 * 1024
+            : 256L * 1024 * 1024;
+
     private readonly List<DepthSample> _samples = new();
     private readonly object _lock = new();
+    private readonly object _ioGate = new();
+    private readonly object _streamLock = new();
     private readonly Instrument _instrument;
     private DateTime _lastSample = DateTime.MinValue;
     private DateTime _lastCompaction = DateTime.MinValue;
     private DateTime _fileDay = DateTime.MinValue;
     private FileStream? _file;
     private BinaryWriter? _writer;
+    private Channel<(string Root, DepthSample Sample)>? _writeChannel;
+    private Task? _writeTask;
+    private CancellationTokenSource? _writeCts;
+    private bool _closed;
     private long _generation;
 
     public LiquidityHistory(Instrument instrument) => _instrument = instrument;
@@ -209,7 +223,35 @@ public sealed class LiquidityHistory
         }
 
         Interlocked.Increment(ref _generation);
-        if (persist && Root != null) Write(s);
+        if (persist && Root is { } root) EnqueueWrite(root, s);
+    }
+
+    /// <summary>Recorta muestras antiguas para ajustar el instrumento a un presupuesto temporal (gobernanza global).</summary>
+    public void TrimToBudget(long maxBytes)
+    {
+        if (maxBytes <= 0) return;
+        bool changed = false;
+        lock (_lock)
+        {
+            if (_samples.Count <= 1) return;
+            long totalBytes = 0;
+            int keepFrom = _samples.Count;
+            for (int i = _samples.Count - 1; i >= 0; i--)
+            {
+                long b = _samples[i].EstimatedBytes;
+                if (totalBytes + b > maxBytes && keepFrom < _samples.Count) break;
+                totalBytes += b;
+                keepFrom = i;
+            }
+
+            if (keepFrom > 0)
+            {
+                _samples.RemoveRange(0, keepFrom);
+                changed = true;
+            }
+        }
+
+        if (changed) Interlocked.Increment(ref _generation);
     }
 
     /// <summary>
@@ -427,33 +469,114 @@ public sealed class LiquidityHistory
         return new DepthSample(time, bestBid, bestAsk, bo, bs, ao, asz, bucket);
     }
 
-    // ===================================================================== disco
+    // ===================================================================== disco (asíncrono fuera del hilo de UI)
 
-    private void Write(DepthSample s)
+    private void EnqueueWrite(string root, DepthSample s)
+    {
+        Channel<(string Root, DepthSample Sample)> ch;
+        lock (_ioGate)
+        {
+            if (_closed) return;
+            if (_writeChannel == null)
+            {
+                _writeChannel = Channel.CreateBounded<(string, DepthSample)>(new BoundedChannelOptions(4096)
+                {
+                    SingleReader = true,
+                    SingleWriter = false,
+                    FullMode = BoundedChannelFullMode.DropOldest,
+                });
+                _writeCts = new CancellationTokenSource();
+                var reader = _writeChannel.Reader;
+                var ct = _writeCts.Token;
+                _writeTask = Task.Run(() => WriteLoopAsync(reader, ct));
+            }
+
+            ch = _writeChannel;
+        }
+
+        ch.Writer.TryWrite((root, s));
+    }
+
+    private async Task WriteLoopAsync(ChannelReader<(string Root, DepthSample Sample)> reader, CancellationToken ct)
     {
         try
         {
-            var day = s.Time.Date;
-            if (_writer == null || day != _fileDay)
+            while (await reader.WaitToReadAsync(ct).ConfigureAwait(false))
             {
-                _writer?.Dispose();
-                _file?.Dispose();
-                var path = DayPath(Root!, _instrument.FeedId, _instrument.Symbol, DateOnly.FromDateTime(day));
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                _file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-                _writer = new BinaryWriter(_file);
-                _fileDay = day;
-            }
+                int batch = 0;
+                while (!ct.IsCancellationRequested && reader.TryRead(out var item))
+                {
+                    WriteSync(item.Root, item.Sample);
+                    if (++batch >= 32)
+                    {
+                        FlushSync();
+                        batch = 0;
+                    }
+                }
 
-            WriteOne(_writer!, s);
-            _writer!.Flush();
+                if (batch > 0) FlushSync();
+            }
         }
-        catch (Exception)
+        catch
         {
-            // sin disco: sigue en memoria
-            _writer = null;
-            _file = null;
+            // cierre
         }
+        finally
+        {
+            CloseStreams();
+        }
+    }
+
+    private void WriteSync(string root, DepthSample s)
+    {
+        lock (_streamLock)
+        {
+            if (_closed && _writeCts?.IsCancellationRequested == true) return;
+            try
+            {
+                var day = s.Time.Date;
+                if (_writer == null || day != _fileDay)
+                {
+                    CloseStreamsLocked();
+                    var path = DayPath(root, _instrument.FeedId, _instrument.Symbol, DateOnly.FromDateTime(day));
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    _file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 1 << 15);
+                    _writer = new BinaryWriter(_file);
+                    _fileDay = day;
+                }
+
+                WriteOne(_writer!, s);
+            }
+            catch
+            {
+                CloseStreamsLocked();
+            }
+        }
+    }
+
+    private void FlushSync()
+    {
+        lock (_streamLock)
+        {
+            try { _writer?.Flush(); }
+            catch { CloseStreamsLocked(); }
+        }
+    }
+
+    private void CloseStreams()
+    {
+        lock (_streamLock) CloseStreamsLocked();
+    }
+
+    private void CloseStreamsLocked()
+    {
+        var w = _writer;
+        var f = _file;
+        _writer = null;
+        _file = null;
+        try { w?.Flush(); } catch { }
+        try { w?.Dispose(); } catch { }
+        try { f?.Dispose(); } catch { }
     }
 
     public static void WriteOne(BinaryWriter w, DepthSample s)
@@ -558,9 +681,38 @@ public sealed class LiquidityHistory
 
     public void Close()
     {
-        _writer?.Dispose();
-        _file?.Dispose();
-        _writer = null;
-        _file = null;
+        Task? waitTask = null;
+        CancellationTokenSource? cts = null;
+        lock (_ioGate)
+        {
+            _closed = true;
+            if (_writeChannel != null)
+            {
+                _writeChannel.Writer.TryComplete();
+                waitTask = _writeTask;
+                cts = _writeCts;
+                _writeChannel = null;
+                _writeTask = null;
+                _writeCts = null;
+            }
+        }
+
+        if (waitTask != null)
+        {
+            try
+            {
+                if (!waitTask.Wait(3000))
+                {
+                    try { cts?.Cancel(); } catch { }
+                    try { waitTask.Wait(500); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        CloseStreams();
+        try { cts?.Dispose(); } catch { }
     }
+
+    public void Dispose() => Close();
 }

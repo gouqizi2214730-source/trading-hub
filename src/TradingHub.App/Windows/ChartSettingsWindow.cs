@@ -26,12 +26,17 @@ internal sealed class ChartSettingsWindow : Window
     private readonly ChartTab _chart;
     private readonly ChartModel _model;
     private readonly List<Action> _refreshers = new();
+    private readonly Avalonia.Threading.DispatcherTimer _saveDebounce;
+    private bool _savePending;
 
     public ChartSettingsWindow(TradingView host, ChartTab chart)
     {
         _host = host;
         _chart = chart;
         _model = chart.Model!;
+        _saveDebounce = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        _saveDebounce.Tick += (_, _) => FlushWorkspaceSave();
+        Closed += (_, _) => FlushWorkspaceSave();
         Title = $"Configuración del gráfico · {chart.Symbol} {_model.Period.DisplayName}";
         Width = 470;
         Height = 700;
@@ -108,7 +113,7 @@ internal sealed class ChartSettingsWindow : Window
             _model.Settings.TradeLineWidth = width.Value;
             widthText.Text = $"{width.Value:0.#} px";
             _model.Invalidate();
-            Workspace.Save(_host);
+            ScheduleWorkspaceSave();
         };
         var style = new ComboBox { Width = 180 };
         foreach (var (value, label) in new[] { (TradeLineStyle.Dashed, "Rayas"), (TradeLineStyle.Solid, "Continua"), (TradeLineStyle.Dotted, "Puntos") })
@@ -119,7 +124,7 @@ internal sealed class ChartSettingsWindow : Window
             if (style.SelectedItem is not ComboBoxItem { Tag: TradeLineStyle v }) return;
             _model.Settings.TradeLineStyle = v;
             _model.Invalidate();
-            Workspace.Save(_host);
+            ScheduleWorkspaceSave();
         };
         _refreshers.Add(() =>
         {
@@ -213,10 +218,25 @@ internal sealed class ChartSettingsWindow : Window
         Changed();
     }
 
+    private void ScheduleWorkspaceSave()
+    {
+        _savePending = true;
+        _saveDebounce.Stop();
+        _saveDebounce.Start();
+    }
+
+    private void FlushWorkspaceSave()
+    {
+        _saveDebounce.Stop();
+        if (!_savePending) return;
+        _savePending = false;
+        Workspace.Save(_host);
+    }
+
     private void Changed()
     {
         _model.ApplyColors();
-        Workspace.Save(_host);
+        ScheduleWorkspaceSave();
         foreach (var r in _refreshers) r();
     }
 
@@ -231,7 +251,7 @@ internal sealed class ChartSettingsWindow : Window
             text.Text = v + " %";
             set(v);
             _model.Invalidate();
-            Workspace.Save(_host);
+            ScheduleWorkspaceSave();
         };
         _refreshers.Add(() => slider.Value = get());
         return Ui.H(10, new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center }, slider, text);
@@ -244,7 +264,7 @@ internal sealed class ChartSettingsWindow : Window
         {
             set(cb.IsChecked == true);
             _model.Invalidate();
-            Workspace.Save(_host);
+            ScheduleWorkspaceSave();
         };
         _refreshers.Add(() => cb.IsChecked = get());
         return cb;

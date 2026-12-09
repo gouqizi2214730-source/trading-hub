@@ -41,6 +41,13 @@ public static class CompactHistory
         return tick * Math.Max(1, k);
     }
 
+    private struct BucketAcc
+    {
+        public decimal BuyVol, BuyPxVol;
+        public decimal SellVol, SellPxVol;
+        public decimal BetweenVol, BetweenPxVol;
+    }
+
     /// <summary>Resume un día (ordenado por tiempo). Devuelve operaciones con id 0 (los ids se asignan al cargar).</summary>
     public static List<Trade> Compress(IReadOnlyList<Trade> trades, decimal tick, int minutes = 60)
     {
@@ -48,7 +55,8 @@ public static class CompactHistory
         var res = new List<Trade>(Math.Min(trades.Count, 1 << 16));
         if (trades.Count == 0) return res;
         decimal bucket = BucketFor(trades[0].Price, tick);
-        var agg = new Dictionary<(decimal Row, TradeSide Side), (decimal Vol, decimal PxVol)>();
+        var agg = new Dictionary<long, BucketAcc>(64);
+        long[] keyBuf = Array.Empty<long>();
         int i = 0;
         while (i < trades.Count)
         {
@@ -66,7 +74,6 @@ public static class CompactHistory
             var first = trades[start];
             res.Add(new Trade(0, first.Time, first.Price, first.Volume, first.Side));
             if (end == start) continue;
-            // máximo y mínimo tal cual (si no son la apertura o el cierre)
             if (hi != start && hi != end) res.Add(new Trade(0, first.Time, trades[hi].Price, trades[hi].Volume, trades[hi].Side));
             if (lo != start && lo != end && lo != hi) res.Add(new Trade(0, first.Time, trades[lo].Price, trades[lo].Volume, trades[lo].Side));
 
@@ -75,17 +82,53 @@ public static class CompactHistory
             {
                 if (k == hi || k == lo) continue;
                 var t = trades[k];
-                decimal row = bucket > 0 ? Math.Floor(t.Price / bucket) * bucket : t.Price;
-                agg.TryGetValue((row, t.Side), out var a);
-                agg[(row, t.Side)] = (a.Vol + t.Volume, a.PxVol + t.Price * t.Volume);
+                long rowKey = bucket > 0 ? (long)Math.Floor(t.Price / bucket) : (tick > 0 ? (long)Math.Round(t.Price / tick) : (long)Math.Round(t.Price * 10000m));
+                ref var a = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(agg, rowKey, out _);
+                switch (t.Side)
+                {
+                    case TradeSide.Buy:
+                        a.BuyVol += t.Volume;
+                        a.BuyPxVol += t.Price * t.Volume;
+                        break;
+                    case TradeSide.Sell:
+                        a.SellVol += t.Volume;
+                        a.SellPxVol += t.Price * t.Volume;
+                        break;
+                    default:
+                        a.BetweenVol += t.Volume;
+                        a.BetweenPxVol += t.Price * t.Volume;
+                        break;
+                }
             }
 
-            foreach (var ((_, side), (vol, pxVol)) in agg.OrderBy(kv => kv.Key.Row).ThenBy(kv => kv.Key.Side))
+            int kc = agg.Count;
+            if (kc > 0)
             {
-                if (vol <= 0) continue;
-                // el precio promedio de la fila, en un tick (queda dentro de la fila y del rango de la hora)
-                decimal px = tick > 0 ? Math.Round(pxVol / vol / tick) * tick : pxVol / vol;
-                res.Add(new Trade(0, first.Time, px, vol, side));
+                if (keyBuf.Length < kc) keyBuf = new long[Math.Max(kc, keyBuf.Length * 2)];
+                int idx = 0;
+                foreach (var rk in agg.Keys) keyBuf[idx++] = rk;
+                Array.Sort(keyBuf, 0, kc);
+                for (int r = 0; r < kc; r++)
+                {
+                    var a = agg[keyBuf[r]];
+                    if (a.BetweenVol > 0)
+                    {
+                        decimal px = tick > 0 ? Math.Round(a.BetweenPxVol / a.BetweenVol / tick) * tick : a.BetweenPxVol / a.BetweenVol;
+                        res.Add(new Trade(0, first.Time, px, a.BetweenVol, TradeSide.None));
+                    }
+
+                    if (a.BuyVol > 0)
+                    {
+                        decimal px = tick > 0 ? Math.Round(a.BuyPxVol / a.BuyVol / tick) * tick : a.BuyPxVol / a.BuyVol;
+                        res.Add(new Trade(0, first.Time, px, a.BuyVol, TradeSide.Buy));
+                    }
+
+                    if (a.SellVol > 0)
+                    {
+                        decimal px = tick > 0 ? Math.Round(a.SellPxVol / a.SellVol / tick) * tick : a.SellPxVol / a.SellVol;
+                        res.Add(new Trade(0, first.Time, px, a.SellVol, TradeSide.Sell));
+                    }
+                }
             }
 
             var last = trades[end];
@@ -150,27 +193,37 @@ public static class CompactHistory
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
-            var tmp = cache + ".tmp";
-            using (var fs = File.Create(tmp))
-            using (var w = new BinaryWriter(fs))
+            var tmp = TradingHub.Common.AtomicFile.TempPath(cache);
+            try
             {
-                w.Write(Magic);
-                w.Write(Version);
-                w.Write(len);
-                w.Write(mtime);
-                w.Write(list.Count);
-                using var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true);
-                using var bw = new BinaryWriter(gz);
-                foreach (var t in list)
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16))
+                using (var w = new BinaryWriter(fs))
                 {
-                    bw.Write(t.Time.Ticks);
-                    bw.Write(t.Price);
-                    bw.Write(t.Volume);
-                    bw.Write((byte)t.Side);
+                    w.Write(Magic);
+                    w.Write(Version);
+                    w.Write(len);
+                    w.Write(mtime);
+                    w.Write(list.Count);
+                    w.Flush();
+                    using var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true);
+                    using var bs = new BufferedStream(gz, 1 << 16);
+                    using var bw = new BinaryWriter(bs);
+                    foreach (var t in list)
+                    {
+                        bw.Write(t.Time.Ticks);
+                        bw.Write(t.Price);
+                        bw.Write(t.Volume);
+                        bw.Write((byte)t.Side);
+                    }
                 }
-            }
 
-            File.Move(tmp, cache, overwrite: true);
+                File.Move(tmp, cache, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
         }
         catch
         {
@@ -186,13 +239,14 @@ public static class CompactHistory
         {
             if (!File.Exists(cache) || !File.Exists(source)) return null;
             var src = new FileInfo(source);
-            using var fs = File.OpenRead(cache);
+            using var fs = new FileStream(cache, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16);
             using var r = new BinaryReader(fs);
             if (r.ReadInt32() != Magic || r.ReadInt32() != Version || r.ReadInt64() != src.Length || r.ReadInt64() != src.LastWriteTimeUtc.Ticks) return null;
             int n = r.ReadInt32();
             var list = new List<Trade>(n);
             using var gz = new GZipStream(fs, CompressionMode.Decompress, leaveOpen: true);
-            using var br = new BinaryReader(gz);
+            using var bs = new BufferedStream(gz, 1 << 16);
+            using var br = new BinaryReader(bs);
             for (int i = 0; i < n; i++)
             {
                 long ticks = br.ReadInt64();

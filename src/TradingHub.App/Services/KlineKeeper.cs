@@ -26,7 +26,7 @@ public sealed class KlineKeeper : IDisposable
     public DateTime? LastRun { get; private set; }
 
     /// <summary>Último estado por instrumento (clave perfil|símbolo → texto).</summary>
-    public Dictionary<string, string> ItemStatus { get; } = new();
+    public System.Collections.Concurrent.ConcurrentDictionary<string, string> ItemStatus { get; } = new();
 
     public event Action? Changed;
 

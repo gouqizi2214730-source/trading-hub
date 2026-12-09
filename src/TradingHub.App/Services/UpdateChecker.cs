@@ -161,6 +161,8 @@ public static class UpdateChecker
     public static async Task<string> DownloadAsync(Release release, IProgress<double>? progress, CancellationToken ct = default)
     {
         if (release.InstallerUrl == null || release.InstallerName == null) throw new InvalidOperationException("Esta versión no trae instalador para esta computadora.");
+        if (string.IsNullOrWhiteSpace(release.Sha256))
+            throw new InvalidDataException("La publicación no incluye huella SHA-256 verificable; por seguridad no se ejecuta el instalador.");
         var dir = Path.Combine(Path.GetTempPath(), "TradingHub-Update");
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(release.InstallerName)}-{release.Version}.exe");
@@ -194,15 +196,12 @@ public static class UpdateChecker
             throw new InvalidDataException("La descarga quedó incompleta; probá de nuevo.");
         }
 
-        if (release.Sha256 != null)
+        string actual;
+        await using (var f = File.OpenRead(part)) actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(f, ct).ConfigureAwait(false));
+        if (!string.Equals(actual, release.Sha256, StringComparison.OrdinalIgnoreCase))
         {
-            string actual;
-            await using (var f = File.OpenRead(part)) actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(f, ct).ConfigureAwait(false));
-            if (!string.Equals(actual, release.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(part);
-                throw new InvalidDataException("El instalador bajado no coincide con el publicado (SHA-256); no se abre.");
-            }
+            File.Delete(part);
+            throw new InvalidDataException("El instalador bajado no coincide con el publicado (SHA-256); no se abre.");
         }
 
         File.Move(part, path, overwrite: true);

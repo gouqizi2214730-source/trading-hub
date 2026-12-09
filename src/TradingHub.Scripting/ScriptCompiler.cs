@@ -14,10 +14,38 @@ public sealed record ScriptDiagnostic(string File, int Line, int Column, string 
 
 public sealed class ScriptCompileResult
 {
+    private Assembly? _assembly;
+    private AssemblyLoadContext? _loadContext;
+
     public bool Success { get; init; }
-    public Assembly? Assembly { get; init; }
+
+    public Assembly? Assembly
+    {
+        get => _assembly;
+        init => _assembly = value;
+    }
+
+    public AssemblyLoadContext? LoadContext
+    {
+        get => _loadContext;
+        init => _loadContext = value;
+    }
+
+    public WeakReference? ContextRef { get; init; }
     public IReadOnlyList<ScriptDiagnostic> Diagnostics { get; init; } = Array.Empty<ScriptDiagnostic>();
     public TimeSpan Elapsed { get; init; }
+
+    /// <summary>Descarga el AssemblyLoadContext coleccionable y suelta las referencias al ensamblado compilado.</summary>
+    public void Unload()
+    {
+        var alc = Interlocked.Exchange(ref _loadContext, null);
+        _assembly = null;
+        if (alc is { IsCollectible: true })
+        {
+            try { alc.Unload(); }
+            catch { /* ya descargado */ }
+        }
+    }
 }
 
 /// <summary>
@@ -67,26 +95,59 @@ public sealed class ScriptCompiler
         return source;
     }
 
-    private static List<MetadataReference> BuildReferences()
+    private static readonly object RefLock = new();
+    private static readonly Dictionary<string, MetadataReference> CachedRefs = new(StringComparer.OrdinalIgnoreCase);
+    private static MetadataReference[]? CachedRefArray;
+    private static bool TpaInitialized;
+
+    /// <summary>True si la ruta pertenece a una carpeta de compilación (bin/ u obj/), tanto en Windows como en POSIX.</summary>
+    public static bool IsBuildArtifactPath(string path) =>
+        path.Contains("/bin/", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("\\bin\\", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("/obj/", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("\\obj\\", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBlockedReference(string fileName) =>
+        fileName.Equals("TradingHub.dll", StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals("TradingHub.App.dll", StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals("TradingHub.Tests.dll", StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals("TradingHub.UiSnapshot.dll", StringComparison.OrdinalIgnoreCase);
+
+    private static IReadOnlyList<MetadataReference> BuildReferences()
     {
-        var refs = new List<MetadataReference>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") is string tpa)
+        lock (RefLock)
         {
-            foreach (var path in tpa.Split(Path.PathSeparator))
+            bool changed = false;
+            if (!TpaInitialized)
             {
-                if (path.Length > 0 && File.Exists(path) && seen.Add(Path.GetFileName(path)))
-                    refs.Add(MetadataReference.CreateFromFile(path));
+                TpaInitialized = true;
+                if (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") is string tpa)
+                {
+                    foreach (var path in tpa.Split(Path.PathSeparator))
+                    {
+                        if (path.Length == 0 || !File.Exists(path)) continue;
+                        string fileName = Path.GetFileName(path);
+                        if (IsBlockedReference(fileName) || CachedRefs.ContainsKey(fileName)) continue;
+                        CachedRefs[fileName] = MetadataReference.CreateFromFile(path);
+                        changed = true;
+                    }
+                }
             }
-        }
 
-        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-        {
-            if (asm.IsDynamic || string.IsNullOrEmpty(asm.Location)) continue;
-            if (seen.Add(Path.GetFileName(asm.Location))) refs.Add(MetadataReference.CreateFromFile(asm.Location));
-        }
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (asm.IsDynamic || asm.IsCollectible || string.IsNullOrEmpty(asm.Location)) continue;
+                string fileName = Path.GetFileName(asm.Location);
+                if (IsBlockedReference(fileName) || CachedRefs.ContainsKey(fileName)) continue;
+                if (!File.Exists(asm.Location)) continue;
+                CachedRefs[fileName] = MetadataReference.CreateFromFile(asm.Location);
+                changed = true;
+            }
 
-        return refs;
+            if (changed || CachedRefArray == null)
+                CachedRefArray = CachedRefs.Values.ToArray();
+            return CachedRefArray;
+        }
     }
 
     /// <summary>Compila archivos .cs en un ensamblado cargado en memoria (descargable).</summary>
@@ -129,7 +190,7 @@ public sealed class ScriptCompiler
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
             optimizationLevel: OptimizationLevel.Release,
             nullableContextOptions: NullableContextOptions.Annotations,
-            allowUnsafe: true);
+            allowUnsafe: false);
         var compilation = CSharpCompilation.Create(assemblyName + "_" + Guid.NewGuid().ToString("N")[..8], trees, BuildReferences(), options);
 
         using var pe = new MemoryStream();
@@ -153,7 +214,15 @@ public sealed class ScriptCompiler
         pdb.Position = 0;
         var alc = new AssemblyLoadContext(assemblyName, isCollectible: true);
         var asm = alc.LoadFromStream(pe, pdb);
-        return new ScriptCompileResult { Success = true, Assembly = asm, Diagnostics = diags, Elapsed = sw.Elapsed };
+        return new ScriptCompileResult
+        {
+            Success = true,
+            Assembly = asm,
+            LoadContext = alc,
+            ContextRef = new WeakReference(alc),
+            Diagnostics = diags,
+            Elapsed = sw.Elapsed,
+        };
     }
 
     private static readonly HashSet<string> IgnoredWarnings = new()

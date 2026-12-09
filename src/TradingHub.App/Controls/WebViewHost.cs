@@ -14,9 +14,13 @@ namespace TradingHub.App.Controls;
 /// </summary>
 public sealed class WebViewHost : NativeControlHost
 {
+    private static readonly object EnvLock = new();
+    private static Task<Microsoft.Web.WebView2.Core.CoreWebView2Environment>? _sharedEnvTask;
+
     private IntPtr _hwnd;
     private Microsoft.Web.WebView2.Core.CoreWebView2Controller? _controller;
     private string? _url;
+    private bool _hostVisible = true;
 
     public static bool Supported => OperatingSystem.IsWindows();
 
@@ -33,7 +37,34 @@ public sealed class WebViewHost : NativeControlHost
         }
     }
 
+    /// <summary>Sincroniza la visibilidad del HWND nativo de WebView2 cuando su vista contenedora se oculta o muestra.</summary>
+    public void SetHostVisible(bool visible)
+    {
+        _hostVisible = visible;
+        if (_controller != null) _controller.IsVisible = _hostVisible && IsVisible;
+    }
+
+    private static Task<Microsoft.Web.WebView2.Core.CoreWebView2Environment> GetSharedEnvironmentAsync()
+    {
+        lock (EnvLock)
+        {
+            if (_sharedEnvTask != null && !_sharedEnvTask.IsFaulted && !_sharedEnvTask.IsCanceled)
+                return _sharedEnvTask;
+            var data = Path.Combine(DataLocation.Root, "Workbench", "WebView2");
+            Directory.CreateDirectory(data);
+            return _sharedEnvTask = Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateAsync(null, data);
+        }
+    }
+
     public void Reload() => _controller?.CoreWebView2.Reload();
+
+    public async Task ExecuteScriptAsync(string script)
+    {
+        var c = _controller;
+        if (c == null) return;
+        try { await c.CoreWebView2.ExecuteScriptAsync(script); }
+        catch { /* control cerrado o aún cargando */ }
+    }
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr CreateWindowEx(int exStyle, string className, string windowName, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
@@ -58,9 +89,7 @@ public sealed class WebViewHost : NativeControlHost
     {
         try
         {
-            var data = Path.Combine(DataLocation.Root, "Workbench", "WebView2");
-            Directory.CreateDirectory(data);
-            var env = await Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateAsync(null, data);
+            var env = await GetSharedEnvironmentAsync();
             var c = await env.CreateCoreWebView2ControllerAsync(hwnd);
             if (_hwnd != hwnd)
             {
@@ -68,21 +97,30 @@ public sealed class WebViewHost : NativeControlHost
                 return;
             }
 
-            _controller = c;
             c.CoreWebView2.Settings.IsStatusBarEnabled = false;
             c.CoreWebView2.Settings.AreDevToolsEnabled = true;
+            // expone __FLOWMAP_SERVER__ antes de cargar shell.js para habilitar ventanas nativas (IN_APP = true)
+            await c.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__FLOWMAP_SERVER__ = location.origin;");
+            if (_hwnd != hwnd)
+            {
+                c.Close();
+                return;
+            }
+
             // ventanas nuevas y enlaces externos: al navegador
             c.CoreWebView2.NewWindowRequested += (_, e) =>
             {
                 e.Handled = true;
                 Shell.OpenUrl(e.Uri);
             };
+            _controller = c;
+            c.IsVisible = _hostVisible && IsVisible;
             UpdateBounds();
             if (_url != null) c.CoreWebView2.Navigate(_url);
         }
         catch (Exception ex)
         {
-            Failed?.Invoke(ex.Message);
+            if (_hwnd == hwnd) Failed?.Invoke(ex.Message);
         }
     }
 
@@ -102,7 +140,7 @@ public sealed class WebViewHost : NativeControlHost
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == IsVisibleProperty && _controller != null) _controller.IsVisible = IsVisible;
+        if (change.Property == IsVisibleProperty && _controller != null) _controller.IsVisible = _hostVisible && IsVisible;
     }
 
     protected override void DestroyNativeControlCore(IPlatformHandle control)

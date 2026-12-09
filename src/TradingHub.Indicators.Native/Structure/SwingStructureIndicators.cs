@@ -294,7 +294,7 @@ public class AnchoredMarketStructure : SceneIndicator
     [Display(Name = "Swings de largo plazo", GroupName = "Largo plazo", Order = 30)] public bool LtSwings { get; set; } = true;
     [Display(Name = "Estructura de largo plazo", GroupName = "Largo plazo", Order = 31)] public bool LtStruct { get; set; } = true;
     [Display(Name = "Validar las rupturas", GroupName = "Dibujo", Order = 40)] public bool Validate { get; set; } = true;
-    [Display(Name = "Etiquetas", GroupName = "Dibujo", Order = 41)] public bool Labels { get; set; } = true;
+    [Display(Name = "Etiquetas", GroupName = "Dibujo", Order = 41)] public new bool Labels { get; set; } = true;
     [Display(Name = "Cajas de estructura", GroupName = "Dibujo", Order = 42)] public bool ShowBoxes { get; set; } = true;
     [Display(Name = "Fondo en la ruptura", GroupName = "Dibujo", Order = 43)] public bool ShowBackground { get; set; } = true;
     [Display(Name = "Alcista", GroupName = "Colores", Order = 50)] public Color BullColor { get; set; } = Color.FromArgb(255, 0, 176, 79);

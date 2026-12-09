@@ -78,6 +78,9 @@ public sealed class ChartTab
     /// <summary>Se llama al cerrar el gráfico (por ejemplo, para cerrar el feed de un replay).</summary>
     internal Action? OnClosed { get; set; }
 
+    /// <summary>Desuscripción de HistoryLoaded pendiente si el gráfico se cierra o cambia antes de terminar la carga.</summary>
+    internal Action? HistoryReadyCleanup { get; set; }
+
     public bool IsReplay => Model?.Data.Feed is ReplayFeed;
 
     public string Caption => Model == null ? Symbol : $"{(IsReplay ? "▶ " : "")}{(Model.Settings.BlindReplay ? "???" : Symbol)} · {Model.Period.DisplayName}";
@@ -755,29 +758,50 @@ public sealed partial class TradingView : UserControl
             var oldIndicators = copyIndicatorsFrom?.Model?.Indicators.Select(s => s.Indicator).ToList();
             // las alertas siguen con el gráfico mientras sea el mismo instrumento (cambiar de período no las borra)
             var oldAlerts = !instrumentChanged && ReferenceEquals(copyIndicatorsFrom, tab) ? tab.Model?.Alerts : null;
-            tab.Model?.Dispose();
+            var oldModel = tab.Model;
+            var oldData = oldModel?.Data;
             var data = _svc.Open(profile.Id, inst);
-            _svc.Klines.Track(profile.Id, inst);
-            var model = new ChartModel(data, period, settings ?? new ChartSettings())
+            ChartModel model;
+            try
             {
-                Trading = _svc.SimBrokerFor(data),
-                Statistics = _svc.StatsProvider,
-            };
-            model.Settings.TimeZoneId = _svc.Settings.TimeZoneId;
-            model.Viewport.BarWidth = model.Settings.Style == ChartStyle.Footprint ? 110 : 8;
-            model.AlertRaised += a => Dispatcher.UIThread.Post(() => ShowAlert(a));
-            if (oldAlerts != null) model.Alerts = oldAlerts;
+                _svc.Klines.Track(profile.Id, inst);
+                model = new ChartModel(data, period, settings ?? new ChartSettings())
+                {
+                    Trading = _svc.SimBrokerFor(data),
+                    Statistics = _svc.StatsProvider,
+                    MaxSyncRecalcMsPerFrame = 6,
+                    LazyDrawnLineCapture = true,
+                };
+                model.Settings.TimeZoneId = _svc.Settings.TimeZoneId;
+                model.Viewport.BarWidth = model.Settings.Style == ChartStyle.Footprint ? 110 : 8;
+                model.AlertRaised += a => Dispatcher.UIThread.Post(() => ShowAlert(a));
+                if (oldAlerts != null) model.Alerts = oldAlerts;
+            }
+            catch
+            {
+                _svc.Hub.Release(data);
+                throw;
+            }
+
+            tab.HistoryReadyCleanup?.Invoke();
+            tab.HistoryReadyCleanup = null;
             tab.Model = model;
             tab.FeedId = profile.Id;
             tab.Symbol = inst.Symbol;
             tab.View.Model = model;
+            oldModel?.Dispose();
+            if (oldData != null) _svc.Hub.Release(oldData);
             SyncDrawingTools(tab);
             // una cuenta de Rithmic se mantiene aunque su sesión todavía se esté conectando
             if (!tab.AccountId.StartsWith("rithmic|", StringComparison.Ordinal) && !_svc.AccountsFor(data).Any(a => a.Id == tab.AccountId)) tab.AccountId = "sim";
             if (instrumentChanged && tab.CrossSymbol != null)
             {
                 tab.CrossSymbol = null;
-                tab.CrossData = null;
+                if (tab.CrossData != null)
+                {
+                    _svc.Hub.Release(tab.CrossData);
+                    tab.CrossData = null;
+                }
             }
 
             model.Account = AccountOf(tab) ?? _svc.AccountFor(data, tab.AccountId);
@@ -807,6 +831,7 @@ public sealed partial class TradingView : UserControl
             void Ready()
             {
                 data.HistoryLoaded -= Ready;
+                tab.HistoryReadyCleanup = null;
                 if (tab.Model?.Data != data) return;
                 var from = TimeZoneInfo.ConvertTimeFromUtc(data.Trades.Count > 0 ? data.Trades.FirstTime : DateTime.UtcNow, model.Settings.TimeZone);
                 _status(data.HistoryError != null
@@ -814,7 +839,11 @@ public sealed partial class TradingView : UserControl
                     : $"{inst.Symbol} listo · {data.Trades.Count:N0} operaciones desde {from:dd/MM HH:mm}");
             }
 
-            if (data.IsLoadingHistory) data.HistoryLoaded += Ready;
+            if (data.IsLoadingHistory)
+            {
+                data.HistoryLoaded += Ready;
+                tab.HistoryReadyCleanup = () => data.HistoryLoaded -= Ready;
+            }
         }
         catch (Exception ex)
         {
@@ -864,10 +893,31 @@ public sealed partial class TradingView : UserControl
     {
         // las estrategias del gráfico se detienen (las posiciones abiertas quedan como están)
         foreach (var cs in chart.Strategies) StopStrategy(cs);
+        chart.HistoryReadyCleanup?.Invoke();
+        chart.HistoryReadyCleanup = null;
+        var data = chart.Model?.Data;
+        var crossData = chart.CrossData;
+        chart.CrossData = null;
+        var drawings = chart.Model?.Drawings;
+        chart.View.Model = null;
         chart.Model?.Dispose();
+        if (data != null) _svc.Hub.Release(data);
+        if (crossData != null) _svc.Hub.Release(crossData);
+        chart.View.DisposeRenderer();
         chart.OnClosed?.Invoke();
         chart.Page = null;
         chart.Window = null;
+        if (drawings != null && _alertLast.Count > 0)
+        {
+            bool stillUsed = false;
+            foreach (var c in AllCharts)
+            {
+                if (ReferenceEquals(c.Model?.Drawings, drawings)) { stillUsed = true; break; }
+            }
+
+            if (!stillUsed)
+                foreach (var d in drawings) _alertLast.Remove(d);
+        }
     }
 
     /// <summary>Cierra un gráfico (de una pestaña o de una ventana aparte).</summary>
@@ -1530,6 +1580,7 @@ public sealed partial class TradingView : UserControl
     // ===================================================================== ciclo (lo llama la ventana a 60 Hz)
 
     private readonly Dictionary<ChartDrawing, decimal> _alertLast = new();
+    private readonly HashSet<ChartTab> _visibleScratch = new(ReferenceEqualityComparer.Instance);
     private int _frame;
 
     /// <summary>Actualiza los gráficos. Con la sección oculta, los de la ventana principal van más lento.</summary>
@@ -1537,20 +1588,35 @@ public sealed partial class TradingView : UserControl
     {
         _frame++;
         bool slowFrame = _frame % 15 == 0;
-        var visible = new HashSet<ChartTab>(ReferenceEqualityComparer.Instance);
+        _visibleScratch.Clear();
         if (mainVisible && _page != null)
-            foreach (var c in _page.Charts.Take(PaneCount(_page.Layout))) visible.Add(c);
+        {
+            int maxPanes = PaneCount(_page.Layout);
+            if (_page.Maximized is { } max)
+                _visibleScratch.Add(max);
+            else
+            {
+                for (int i = 0; i < _page.Charts.Count && i < maxPanes; i++)
+                    _visibleScratch.Add(_page.Charts[i]);
+            }
+        }
 
         foreach (var page in _pages)
         {
-            if (!mainVisible && !slowFrame) break;
+            bool isCurrentPage = mainVisible && ReferenceEquals(page, _page);
+            if (!isCurrentPage && !slowFrame) continue;
             foreach (var t in page.Charts)
             {
                 if (t.Model == null) continue;
+                bool isVisible = isCurrentPage && _visibleScratch.Contains(t);
+                if (!isVisible && !slowFrame) continue;
                 t.Model.Update();
                 CheckAlerts(t);
-                if (t.Model.IsDirty && visible.Contains(t)) t.View.InvalidateVisual();
-                if (visible.Contains(t)) t.DrawingBar?.Refresh();
+                if (isVisible)
+                {
+                    if (t.Model.IsDirty) t.View.InvalidateVisual();
+                    t.DrawingBar?.Refresh();
+                }
             }
         }
 
@@ -1599,8 +1665,11 @@ public sealed partial class TradingView : UserControl
         var m = t.Model!;
         decimal last = m.Data.LastPrice;
         if (last == 0) return;
-        foreach (var d in m.Drawings.Where(d => d.IsAlert && d.Points.Count > 0).ToList())
+        var drawings = m.Drawings;
+        for (int i = drawings.Count - 1; i >= 0; i--)
         {
+            var d = drawings[i];
+            if (!d.IsAlert || d.Points.Count == 0) continue;
             decimal level = (decimal)d.Points[0].Price;
             if (_alertLast.TryGetValue(d, out var prev) && prev != 0 && Math.Sign(prev - level) != Math.Sign(last - level))
             {
@@ -1608,9 +1677,11 @@ public sealed partial class TradingView : UserControl
                 if (d.Text == "alerta") d.Text = "";
                 d.Dashed = false;
                 d.LineStyle = LineStyleKind.Solid;
+                _alertLast.Remove(d);
                 DrawingsTouched(t);
                 _svc.Alerts.Raise(AlertKind.Price, t.Symbol, "Precio", $"tocó {m.Instrument.FormatPrice(level)}" + (string.IsNullOrEmpty(d.Text) ? "" : " · " + d.Text));
                 m.Invalidate();
+                continue;
             }
 
             _alertLast[d] = last;

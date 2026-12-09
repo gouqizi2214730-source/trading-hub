@@ -32,7 +32,83 @@ public static class Lang
     private static readonly object Gate = new();
     private const int Key = 3;
 
-    private sealed record Template(Regex Pattern, string Output, int Holes, int Literal, HashSet<string> Suffixes);
+    private sealed class Template
+    {
+        public required string RawKey { get; init; }
+        public required string Output { get; init; }
+        public required int Literal { get; init; }
+        private Regex? _pattern;
+        private HashSet<string>? _suffixes;
+        private bool _compiled;
+
+        public bool TryMatch(string text, out System.Text.RegularExpressions.Match match, out HashSet<string> suffixes)
+        {
+            if (!_compiled)
+            {
+                CompileRegex();
+                _compiled = true;
+            }
+
+            if (_pattern == null)
+            {
+                match = System.Text.RegularExpressions.Match.Empty;
+                suffixes = _suffixes ?? EmptySuffixes;
+                return false;
+            }
+
+            match = _pattern.Match(text);
+            suffixes = _suffixes ?? EmptySuffixes;
+            return match.Success;
+        }
+
+        private void CompileRegex()
+        {
+            try
+            {
+                int letterCount = 0;
+                for (int i = 0; i < RawKey.Length; i++)
+                {
+                    if (RawKey[i] == '{' && TrySkipHole(RawKey, i, out int next)) { i = next - 1; continue; }
+                    if (char.IsLetter(RawKey[i])) letterCount++;
+                }
+
+                string hole = letterCount < 3 ? @"[-+−]?\d[\d.,]*" : ".*?";
+                var sb = new StringBuilder("^");
+                var seen = new HashSet<string>();
+                HashSet<string>? suffixes = null;
+                foreach (Match tok in TokenRegex.Matches(RawKey))
+                {
+                    if (tok.Groups[1].Success)
+                    {
+                        var name = "p" + tok.Groups[1].Value;
+                        sb.Append(seen.Add(name) ? $"(?<{name}>{hole})" : $@"\k<{name}>");
+                        if (tok.Index > 0 && char.IsLetter(RawKey[tok.Index - 1]))
+                        {
+                            suffixes ??= new HashSet<string>();
+                            suffixes.Add(name);
+                        }
+                    }
+                    else
+                    {
+                        var lit = tok.Value == "{{" ? "{" : tok.Value == "}}" ? "}" : tok.Value;
+                        sb.Append(Regex.Escape(lit));
+                    }
+                }
+
+                sb.Append('$');
+                _pattern = new Regex(sb.ToString(), RegexOptions.Singleline | RegexOptions.CultureInvariant);
+                _suffixes = suffixes;
+            }
+            catch (ArgumentException)
+            {
+                _pattern = null;
+            }
+        }
+    }
+
+    private static readonly HashSet<string> EmptySuffixes = new();
+    private static readonly Regex TokenRegex = new(@"\{\{|\}\}|\{(\d+)\}|[^{}]+|[{}]", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex OutputHoleRegex = new(@"(?<!\{)\{(\d+)\}(?!\})", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public static string Default(bool existingUser)
     {
@@ -78,15 +154,16 @@ public static class Lang
             foreach (var (key, value) in map)
             {
                 if (string.IsNullOrEmpty(value)) continue;
-                if (value == key && !Regex.IsMatch(key, @"\p{L}\{\d+\}")) continue;
+                if (value == key && !HasLetterBeforeHole(key)) continue;
                 if (!HasHoles(key))
                 {
-                    Exact[Unescape(key)] = Unescape(value);
-                    Upper.TryAdd(Unescape(key).ToUpperInvariant(), Unescape(value));
+                    string uKey = Unescape(key), uVal = Unescape(value);
+                    Exact[uKey] = uVal;
+                    Upper.TryAdd(uKey.ToUpperInvariant(), uVal);
                     continue;
                 }
 
-                var t = Compile(key, value);
+                var t = CreateTemplate(key, value);
                 if (t == null) continue;
                 string start = LiteralStart(key);
                 if (start.Length >= Key)
@@ -228,24 +305,31 @@ public static class Lang
 
     private static string? Match(string text)
     {
-        IEnumerable<Template> candidates = text.Length >= Key && ByStart.TryGetValue(text[..Key], out var list) ? list.Concat(Loose) : Loose;
-        foreach (var t in candidates)
+        if (text.Length >= Key && ByStart.TryGetValue(text[..Key], out var list))
         {
-            var m = t.Pattern.Match(text);
-            if (!m.Success) continue;
-            return Regex.Replace(t.Output, @"(?<!\{)\{(\d+)\}(?!\})", h =>
-            {
-                var name = "p" + h.Groups[1].Value;
-                var g = m.Groups[name];
-                if (!g.Success) return h.Value;
-                if (t.Suffixes.Contains(name) && g.Value is "" or "s" or "es" or "n")
-                    return Current == English && g.Value is "s" or "es" && h.Index > 0 && char.IsLetter(t.Output[h.Index - 1]) ? "s" : "";
-
-                return Part(g.Value);
-            }).Replace("{{", "{").Replace("}}", "}");
+            for (int i = 0; i < list.Count; i++)
+                if (TryApplyTemplate(list[i], text) is { } hit) return hit;
         }
 
+        for (int i = 0; i < Loose.Count; i++)
+            if (TryApplyTemplate(Loose[i], text) is { } hit) return hit;
+
         return null;
+    }
+
+    private static string? TryApplyTemplate(Template t, string text)
+    {
+        if (!t.TryMatch(text, out var m, out var suffixes)) return null;
+        return OutputHoleRegex.Replace(t.Output, h =>
+        {
+            var name = "p" + h.Groups[1].Value;
+            var g = m.Groups[name];
+            if (!g.Success) return h.Value;
+            if (suffixes.Contains(name) && g.Value is "" or "s" or "es" or "n")
+                return Current == English && g.Value is "s" or "es" && h.Index > 0 && char.IsLetter(t.Output[h.Index - 1]) ? "s" : "";
+
+            return Part(g.Value);
+        }).Replace("{{", "{").Replace("}}", "}");
     }
 
     private static string Part(string value)
@@ -258,50 +342,81 @@ public static class Lang
         return value;
     }
 
-    private static Template? Compile(string key, string output)
+    private static Template? CreateTemplate(string key, string output)
     {
-        try
+        int literal = 0;
+        for (int i = 0; i < key.Length; i++)
         {
-            string hole = Regex.Replace(key, @"\{\d+\}", "").Count(char.IsLetter) < 3 ? @"[-+−]?\d[\d.,]*" : ".*?";
-            var sb = new StringBuilder("^");
-            var seen = new HashSet<string>();
-            var suffixes = new HashSet<string>();
-            int literal = 0, holes = 0;
-            foreach (Match tok in Regex.Matches(key, @"\{\{|\}\}|\{(\d+)\}|[^{}]+|[{}]"))
+            char c = key[i];
+            if (c == '{')
             {
-                if (tok.Groups[1].Success)
-                {
-                    var name = "p" + tok.Groups[1].Value;
-                    sb.Append(seen.Add(name) ? $"(?<{name}>{hole})" : $@"\k<{name}>");
-                    if (tok.Index > 0 && char.IsLetter(key[tok.Index - 1])) suffixes.Add(name);
-                    holes++;
-                }
-                else
-                {
-                    var lit = tok.Value == "{{" ? "{" : tok.Value == "}}" ? "}" : tok.Value;
-                    sb.Append(Regex.Escape(lit));
-                    literal += lit.Length;
-                }
+                if (i + 1 < key.Length && key[i + 1] == '{') { literal++; i++; continue; }
+                if (TrySkipHole(key, i, out int next)) { i = next - 1; continue; }
+                literal++;
             }
+            else if (c == '}' && i + 1 < key.Length && key[i + 1] == '}')
+            {
+                literal++;
+                i++;
+            }
+            else literal++;
+        }
 
-            if (literal < 2) return null;
-            sb.Append('$');
-            return new Template(new Regex(sb.ToString(), RegexOptions.Singleline | RegexOptions.CultureInvariant), output, holes, literal, suffixes);
-        }
-        catch (ArgumentException)
-        {
-            return null;
-        }
+        return literal < 2 ? null : new Template { RawKey = key, Output = output, Literal = literal };
     }
 
-    private static bool HasHoles(string key) => Regex.IsMatch(key, @"(?<!\{)\{\d+\}(?!\})");
+    private static bool TrySkipHole(string s, int index, out int nextIndex)
+    {
+        nextIndex = index;
+        if (index >= s.Length || s[index] != '{') return false;
+        if (index > 0 && s[index - 1] == '{') return false;
+        int j = index + 1;
+        while (j < s.Length && char.IsAsciiDigit(s[j])) j++;
+        if (j == index + 1 || j >= s.Length || s[j] != '}') return false;
+        if (j + 1 < s.Length && s[j + 1] == '}') return false;
+        nextIndex = j + 1;
+        return true;
+    }
 
-    private static string Unescape(string s) => s.Replace("{{", "{").Replace("}}", "}");
+    private static bool HasLetterBeforeHole(string key)
+    {
+        for (int i = 1; i < key.Length; i++)
+            if (key[i] == '{' && char.IsLetter(key[i - 1]) && TrySkipHole(key, i, out _))
+                return true;
+        return false;
+    }
+
+    private static bool HasHoles(string key)
+    {
+        for (int i = 0; i < key.Length; i++)
+            if (key[i] == '{' && TrySkipHole(key, i, out _))
+                return true;
+        return false;
+    }
+
+    private static string Unescape(string s) => s.Contains("{{", StringComparison.Ordinal) || s.Contains("}}", StringComparison.Ordinal) ? s.Replace("{{", "{").Replace("}}", "}") : s;
 
     private static string LiteralStart(string key)
     {
-        var m = Regex.Match(key, @"^((?:\{\{|\}\}|[^{}])*)");
-        return Unescape(m.Groups[1].Value);
+        var sb = new StringBuilder();
+        for (int i = 0; i < key.Length; i++)
+        {
+            char c = key[i];
+            if (c == '{')
+            {
+                if (i + 1 < key.Length && key[i + 1] == '{') { sb.Append('{'); i++; continue; }
+                break;
+            }
+            if (c == '}')
+            {
+                if (i + 1 < key.Length && key[i + 1] == '}') { sb.Append('}'); i++; continue; }
+                break;
+            }
+
+            sb.Append(c);
+        }
+
+        return sb.ToString();
     }
 
     private static bool HasLetter(string s)

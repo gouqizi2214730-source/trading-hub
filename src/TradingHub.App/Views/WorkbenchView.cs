@@ -38,6 +38,7 @@ public sealed class WorkbenchView : UserControl
         if (WebViewHost.Supported && WorkbenchServer.HasModules)
         {
             _web = new WebViewHost();
+            if (module == null) WorkbenchWindows.RegisterPrimaryHost(_web);
             _web.Failed += msg => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
                 _body.Children.Clear();
@@ -58,6 +59,12 @@ public sealed class WorkbenchView : UserControl
         root.Children.Add(_body);
         Content = root;
         _ = StartAsync(module);
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == IsVisibleProperty) _web?.SetHostVisible(IsVisible);
     }
 
     private static Control Message(string title, string text) => new StackPanel
@@ -114,16 +121,63 @@ internal static class WorkbenchWindows
 {
     private static readonly string[] Modules = { "flowmap", "aggr", "lmap", "derivs", "options", "tools" };
     private static readonly Dictionary<string, Window> Open = new();
+    private static WeakReference<WebViewHost>? _primaryHost;
+
+    public static void RegisterPrimaryHost(WebViewHost host) => _primaryHost = new WeakReference<WebViewHost>(host);
+
+    private static void NotifyPrimary()
+    {
+        var list = OpenModules();
+        var json = System.Text.Json.JsonSerializer.Serialize(list);
+        void Run()
+        {
+            if (_primaryHost != null && _primaryHost.TryGetTarget(out var host))
+                _ = host.ExecuteScriptAsync($"window.__vpfmWindows?.({json});");
+        }
+
+        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess()) Run();
+        else Avalonia.Threading.Dispatcher.UIThread.Post(Run);
+    }
 
     public static string[] OpenModules()
     {
         lock (Open) return Open.Keys.ToArray();
     }
 
-    /// <summary>open / focus / close de un módulo; main / sync no hacen nada (la ventana principal es la de KVP).</summary>
+    /// <summary>Cierra todas las ventanas emergentes del Workbench (al salir de KVP).</summary>
+    public static void CloseAll()
+    {
+        Window[] windows;
+        lock (Open)
+        {
+            windows = Open.Values.ToArray();
+            Open.Clear();
+        }
+
+        if (windows.Length == 0) return;
+        void CloseNow()
+        {
+            foreach (var w in windows)
+            {
+                try { w.Close(); }
+                catch { /* ya cerrada */ }
+            }
+        }
+
+        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess()) CloseNow();
+        else Avalonia.Threading.Dispatcher.UIThread.Post(CloseNow);
+    }
+
+    /// <summary>open / focus / close de un módulo; sync empuja el estado actual al host principal.</summary>
     public static bool Operate(WorkbenchServer server, string op, string mod)
     {
-        if (op is "main" or "sync") return true;
+        if (op == "main") return true;
+        if (op == "sync")
+        {
+            NotifyPrimary();
+            return true;
+        }
+
         if (op is not ("open" or "focus" or "close") || !Modules.Contains(mod)) return false;
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
         {
@@ -132,12 +186,14 @@ internal static class WorkbenchWindows
             if (op == "close")
             {
                 w?.Close();
+                NotifyPrimary();
                 return;
             }
 
             if (w != null)
             {
                 w.Activate();
+                NotifyPrimary();
                 return;
             }
 
@@ -154,8 +210,10 @@ internal static class WorkbenchWindows
             w.Closed += (_, _) =>
             {
                 lock (Open) Open.Remove(mod);
+                NotifyPrimary();
             };
             w.Show();
+            NotifyPrimary();
         });
         return true;
     }

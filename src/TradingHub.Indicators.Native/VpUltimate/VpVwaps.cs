@@ -47,17 +47,10 @@ public struct VwapSum
 
     public static VwapSum Of(IndicatorCandle c, VpVwapSource src)
     {
-        var s = new VwapSum();
         if (src == VpVwapSource.Trades)
         {
-            foreach (var l in c.GetAllPriceLevels())
-            {
-                s.Pv += l.Price * l.Volume;
-                s.P2v += l.Price * l.Price * l.Volume;
-                s.V += l.Volume;
-            }
-
-            if (s.V > 0) return s;
+            var (pv, p2v, v) = c.GetFootprintVwapSums();
+            if (v > 0) return new VwapSum { Pv = pv, P2v = p2v, V = v };
         }
 
         decimal p = src == VpVwapSource.Close ? c.Close : (c.High + c.Low + c.Close) / 3;

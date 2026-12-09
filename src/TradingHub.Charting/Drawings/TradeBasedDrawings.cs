@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using SkiaSharp;
 using TradingHub.Data;
 using TradingHub.Market;
@@ -61,10 +62,11 @@ public sealed class TradeDrawingCalc
             if (bar < series.Count - 1 && c.LastTradeIndex < 0) end = s.Processed - 1; // vela sin operaciones
             if (end >= s.Processed)
             {
+                var inst = series.Instrument;
                 for (int i = s.Processed; i <= end; i++)
                 {
-                    decimal p = store.GetPrice(i);
-                    decimal v = store.GetVolume(i);
+                    store.ReadAt(i, out _, out _, out long pt, out decimal v, out _);
+                    decimal p = inst.FromTicks(pt);
                     s.Pv += p * v;
                     s.V += v;
                     s.P2v += p * p * v;
@@ -99,37 +101,105 @@ public sealed class TradeDrawingCalc
 
     private string _profileKey = "";
     private long _profileGeneration = -1;
+    private int _profileStart;
+    private int _profileEnd;
     private int _profileCount;
+    private bool _profileOpen;
+    private long _profileLo = long.MaxValue, _profileHi = long.MinValue;
+    private Dictionary<long, (decimal Bid, decimal Ask)>? _profileTicks;
     private ProfileResult? _profile;
 
-    /// <summary>Perfil de las operaciones entre dos instantes (la mayor hasta ahora si <paramref name="toUtc"/> es futuro).</summary>
+    /// <summary>Perfil de las operaciones entre dos instantes (actualización incremental O(Δ) en cola viva).</summary>
     public ProfileResult? FixedRangeProfile(TradeStore store, Instrument instrument, DateTime fromUtc, DateTime toUtc, int rows, int valueAreaPercent)
     {
         if (toUtc < fromUtc) (fromUtc, toUtc) = (toUtc, fromUtc);
         bool open = toUtc >= store.LastTime; // sigue creciendo con cada operación
         string key = string.Join("|", fromUtc.Ticks, toUtc.Ticks, rows, valueAreaPercent, instrument.TickSize);
-        if (_profile != null && _profileKey == key && _profileGeneration == store.Generation && (!open || _profileCount == store.Count)) return _profile;
-        _profileKey = key;
-        _profileGeneration = store.Generation;
-        _profileCount = store.Count;
+        if (_profile != null && _profileKey == key && _profileGeneration == store.Generation && ((!open && !_profileOpen) || _profileCount == store.Count)) return _profile;
 
-        int a = store.LowerBound(fromUtc), b = store.LowerBound(toUtc);
-        if (b <= a) return _profile = null;
-        // agrupado por precio en la GPU si hay (millones de operaciones) o en la CPU en paralelo
-        var bins = TradingHub.Compute.GpuCompute.BinByPrice(store, a, b);
-        if (bins == null) return _profile = null;
-        long lo = bins.Low, hi = bins.High;
+        bool canIncrement = _profileOpen && _profileTicks != null && _profileKey == key && _profileGeneration == store.Generation && _profileCount <= store.Count;
+        int a = canIncrement ? _profileStart : store.LowerBound(fromUtc);
+        int b = store.LowerBound(toUtc);
+        if (b <= a)
+        {
+            _profileKey = key;
+            _profileGeneration = store.Generation;
+            _profileCount = store.Count;
+            _profileOpen = open;
+            _profileTicks = null;
+            return _profile = null;
+        }
+
+        if (canIncrement && b >= _profileEnd)
+        {
+            for (int i = _profileEnd; i < b; i++)
+            {
+                store.ReadAt(i, out _, out _, out long pt, out decimal v, out var side);
+                if (pt < _profileLo) _profileLo = pt;
+                if (pt > _profileHi) _profileHi = pt;
+                ref var acc = ref CollectionsMarshal.GetValueRefOrAddDefault(_profileTicks!, pt, out _);
+                if (side == TradeSide.Buy) acc.Ask += v;
+                else if (side == TradeSide.Sell) acc.Bid += v;
+                else { decimal half = v / 2; acc.Bid += half; acc.Ask += half; }
+            }
+
+            _profileEnd = b;
+            _profileCount = store.Count;
+            _profileOpen = open;
+        }
+        else
+        {
+            _profileKey = key;
+            _profileGeneration = store.Generation;
+            _profileStart = a;
+            _profileEnd = b;
+            _profileCount = store.Count;
+            _profileOpen = open;
+            _profileTicks = new Dictionary<long, (decimal Bid, decimal Ask)>(512);
+            _profileLo = long.MaxValue;
+            _profileHi = long.MinValue;
+
+            // agrupado inicial por precio en la GPU/CPU rápida (millones de operaciones), o disperso si el rango excede el tope denso
+            var bins = TradingHub.Compute.GpuCompute.BinByPrice(store, a, b);
+            if (bins != null)
+            {
+                _profileLo = bins.Low;
+                _profileHi = bins.High;
+                long binSpan = bins.High - bins.Low + 1;
+                for (long i = 0; i < binSpan; i++)
+                {
+                    double bidV = bins.Bid[i], askV = bins.Ask[i];
+                    if (bidV == 0 && askV == 0) continue;
+                    _profileTicks[bins.Low + i] = ((decimal)bidV, (decimal)askV);
+                }
+            }
+            else
+            {
+                for (int i = a; i < b; i++)
+                {
+                    store.ReadAt(i, out _, out _, out long pt, out decimal v, out var side);
+                    if (pt < _profileLo) _profileLo = pt;
+                    if (pt > _profileHi) _profileHi = pt;
+                    ref var acc = ref CollectionsMarshal.GetValueRefOrAddDefault(_profileTicks, pt, out _);
+                    if (side == TradeSide.Buy) acc.Ask += v;
+                    else if (side == TradeSide.Sell) acc.Bid += v;
+                    else { decimal half = v / 2; acc.Bid += half; acc.Ask += half; }
+                }
+            }
+        }
+
+        if (_profileTicks == null || _profileTicks.Count == 0 || _profileLo > _profileHi) return _profile = null;
+        long lo = _profileLo, hi = _profileHi;
         decimal tick = instrument.TickSize;
         long span = hi - lo + 1;
         long ticksPerRow = rows <= 0 ? 1 : Math.Max(1, (long)Math.Ceiling(span / (double)rows));
         var result = new ProfileResult { RowSize = tick * ticksPerRow, Low = instrument.FromTicks(lo), High = instrument.FromTicks(hi), Trades = b - a, From = fromUtc, To = toUtc };
-        for (long i = 0; i < span; i++)
+        foreach (var (pt, v) in _profileTicks)
         {
-            double bidV = bins.Bid[i], askV = bins.Ask[i];
-            if (bidV == 0 && askV == 0) continue;
-            decimal row = instrument.FromTicks(lo + i / ticksPerRow * ticksPerRow);
+            long offset = pt - lo;
+            decimal row = instrument.FromTicks(lo + offset / ticksPerRow * ticksPerRow);
             result.Rows.TryGetValue(row, out var r);
-            result.Rows[row] = (r.Bid + (decimal)bidV, r.Ask + (decimal)askV);
+            result.Rows[row] = (r.Bid + v.Bid, r.Ask + v.Ask);
         }
 
         decimal max = -1, poc = 0, total = 0;
@@ -147,15 +217,25 @@ public sealed class TradeDrawingCalc
         result.Poc = poc;
         result.Total = total;
         result.MaxVolume = max;
-        var prices = result.Rows.Keys.ToList();
-        int pi = prices.IndexOf(poc), up = pi, dn = pi;
-        decimal acc = max, target = total * valueAreaPercent / 100m;
-        decimal Vol(int i) => result.Rows[prices[i]].Bid + result.Rows[prices[i]].Ask;
-        while (acc < target && (up < prices.Count - 1 || dn > 0))
+        int n = result.Rows.Count;
+        var prices = new decimal[n];
+        var vols = new decimal[n];
+        int idx = 0, pi = 0;
+        foreach (var (row, v) in result.Rows)
         {
-            decimal vu = up < prices.Count - 1 ? Vol(up + 1) : -1, vd = dn > 0 ? Vol(dn - 1) : -1;
-            if (vu >= vd) acc += Vol(++up);
-            else acc += Vol(--dn);
+            prices[idx] = row;
+            vols[idx] = v.Bid + v.Ask;
+            if (row == poc) pi = idx;
+            idx++;
+        }
+
+        int up = pi, dn = pi;
+        decimal accVol = max, target = total * valueAreaPercent / 100m;
+        while (accVol < target && (up < n - 1 || dn > 0))
+        {
+            decimal vu = up < n - 1 ? vols[up + 1] : -1, vd = dn > 0 ? vols[dn - 1] : -1;
+            if (vu >= vd) accVol += vols[++up];
+            else accVol += vols[--dn];
         }
 
         result.Vah = prices[up] + result.RowSize - tick;

@@ -27,32 +27,13 @@ public sealed partial class TradingView
     private readonly TapeView _tape = new();
     private int _lastTradeCount;
     private DepthSnapshot? _lastDepth;
-    private bool _syncing;
-
-    // ticket
-    private readonly ComboBox _accountBox = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
 
     // el panel de trading de la derecha es el mismo Chart Trader, atado al gráfico activo (así nunca queda atrás)
     private readonly Border _dockedTraderHost = new();
     private ChartTraderPanel? _dockedTrader;
-    private readonly NumericUpDown _qty = new() { Value = 1, Minimum = 0, Increment = 1, FormatString = "0.####", HorizontalAlignment = HorizontalAlignment.Stretch };
-    private readonly WrapPanel _qtyPresets = new() { ItemSpacing = 6, LineSpacing = 6 };
-    private readonly TextBlock _buyPrice = new() { FontSize = 11, Opacity = 0.85, HorizontalAlignment = HorizontalAlignment.Center };
-    private readonly TextBlock _sellPrice = new() { FontSize = 11, Opacity = 0.85, HorizontalAlignment = HorizontalAlignment.Center };
-    // alto fijo de dos líneas: si cambiara con cada actualización, empujaría el DOM arriba y abajo
-    private readonly TextBlock _positionText = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, Height = 34, MaxLines = 2 };
-    private readonly TextBlock _accountWarning = new() { FontSize = 11, Foreground = Brushes.OrangeRed, TextWrapping = TextWrapping.Wrap, IsVisible = false };
+    private decimal _activeQty = 1m;
+    private decimal[] _qtyPresetValues = { 1m, 2m, 3m, 5m, 10m };
     private ChoiceButton<int>? _domStep;
-
-    // stop y objetivos automáticos
-    private readonly CheckBox _bracketAuto = new() { Content = "Ponerlos solos al entrar" };
-    private readonly NumericUpDown _slTicks = new() { Minimum = 0, Maximum = 100000, Increment = 1, FormatString = "0", Width = 96 };
-    private readonly StackPanel _targetRows = new() { Spacing = 6 };
-    private readonly CheckBox _beAfterTp1 = new() { Content = "Stop a breakeven al llenar el objetivo 1" };
-    private readonly TextBlock _bracketSummary = new() { FontSize = 11, Classes = { "faint" }, TextWrapping = TextWrapping.Wrap };
-    private BracketTemplate? _template;
-
-    private Button? _buyButton;
 
     // secciones del panel: Chart Trader, DOM y cinta, una debajo de la otra. Se reparten el alto (con divisores para
     // cambiarlo) y cada una se desplaza adentro; cualquiera se puede sacar a una ventana aparte
@@ -359,175 +340,12 @@ public sealed partial class TradingView
 
     private Control BuildTicket()
     {
-        _accountBox.SelectionChanged += (_, _) =>
-        {
-            if (_syncing || _active == null || _accountBox.SelectedItem is not ComboBoxItem { Tag: AccountOption a } || a.Id == _active.AccountId) return;
-            var chart = _active;
-            // después de que el selector termine de cerrarse (rehacerlo adentro de su propio evento lo dejaba trabado)
-            Dispatcher.UIThread.Post(() => SetChartAccount(chart, a.Id));
-        };
-        _qty.ValueChanged += (_, _) =>
-        {
-            if (_syncing || _active == null) return;
-            _active.Quantity = Qty();
-            _active.Trader?.SyncQuantity();
-            if (ReferenceEquals(_dockedTrader?.Chart, _active)) _dockedTrader!.SyncQuantity();
-        };
-
-        var buy = new Button { MinHeight = 48 }.Classes("buy");
-        buy.Content = Ui.V(0, new TextBlock { Text = "COMPRAR", FontWeight = FontWeight.Bold, HorizontalAlignment = HorizontalAlignment.Center }, _buyPrice);
-        buy.Click += async (_, _) => await TradeAsync(_active, OrderTypes.Market, OrderDirections.Buy, 0);
-        _buyButton = buy;
-        var sell = new Button { MinHeight = 48 }.Classes("sell");
-        sell.Content = Ui.V(0, new TextBlock { Text = "VENDER", FontWeight = FontWeight.Bold, HorizontalAlignment = HorizontalAlignment.Center }, _sellPrice);
-        sell.Click += async (_, _) => await TradeAsync(_active, OrderTypes.Market, OrderDirections.Sell, 0);
-        var buySell = Ui.Row(10, sell, buy);
-
-        Button Small(string text, string tip, Action a)
-        {
-            var b = new Button { Content = text, Padding = new Thickness(4, 5), FontSize = 12 };
-            ToolTip.SetTip(b, tip);
-            b.Click += (_, _) => a();
-            return b;
-        }
-
-        var actions = Ui.Row(8,
-            Small("Cerrar", "Cierra toda la posición a mercado y cancela las órdenes", () => _ = AccountActionAsync(_active, acc => acc.Flatten(), "Posición cerrada")),
-            Small("Revertir", "Da vuelta la posición", () => _ = AccountActionAsync(_active, acc => acc.Reverse(), "Posición revertida")),
-            Small("Cancelar", "Cancela todas las órdenes", () => _ = AccountActionAsync(_active, acc => acc.CancelAll(), "Órdenes canceladas")));
-
-        // parciales: cierran una parte a mercado; stop y objetivos se ajustan solos
-        var partials = Ui.Row(6,
-            Small("25%", "Cerrar el 25% de la posición a mercado", () => _ = BracketActionAsync(_active, b => b.ClosePartial(0.25m), "Cerrar el 25% de la posición")),
-            Small("50%", "Cerrar la mitad de la posición a mercado", () => _ = BracketActionAsync(_active, b => b.ClosePartial(0.5m), "Cerrar la mitad de la posición")),
-            Small("75%", "Cerrar el 75% de la posición a mercado", () => _ = BracketActionAsync(_active, b => b.ClosePartial(0.75m), "Cerrar el 75% de la posición")),
-            Small("BE", "Mover el stop a breakeven (precio de entrada)", () => _ = BracketActionAsync(_active, b => b.MoveStopToBreakeven(), "Mover el stop a breakeven")));
-
-        var partialRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
-        partialRow.Children.Add(new TextBlock { Text = "Parcial", VerticalAlignment = VerticalAlignment.Center, Classes = { "muted" }, Margin = new Thickness(0, 0, 10, 0) });
-        Grid.SetColumn(partials, 1);
-        partialRow.Children.Add(partials);
-
-        // (la cantidad y sus atajos ahora van en los botones del DOM)
-        var panel = Ui.V(10,
-            _accountBox,
-            _accountWarning,
-            buySell,
-            actions,
-            partialRow,
-            BuildBracketEditor(),
-            _positionText);
-        panel.Margin = new Thickness(14, 0, 14, 14);
-
-        // (los controles viejos de arriba siguen armados porque el DOM y los atajos usan su cantidad, pero se muestra el Chart Trader)
-        _ = panel;
         var box = new DockPanel();
         var header = SectionHeader("Chart Trader", () => SetPanel("ticket", false), BuildDetachButton("ticket"));
         DockPanel.SetDock(header, Dock.Top);
         box.Children.Add(header);
         box.Children.Add(_dockedTraderHost);
         return box;
-    }
-
-    private Control BuildBracketEditor()
-    {
-        _bracketAuto.IsCheckedChanged += (_, _) => EditTemplate(t => t.Enabled = _bracketAuto.IsChecked == true);
-        _slTicks.ValueChanged += (_, _) => EditTemplate(t => t.StopTicks = (int)(_slTicks.Value ?? 0));
-        _beAfterTp1.IsCheckedChanged += (_, _) => EditTemplate(t => t.BreakevenAfterFirstTarget = _beAfterTp1.IsChecked == true);
-        ToolTip.SetTip(_bracketAuto, "Al abrir una posición (o al llenarse una orden de entrada) se ponen el stop y los objetivos de abajo, en ticks desde la entrada.");
-
-        var slRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        slRow.Children.Add(new TextBlock { Text = "Stop loss (ticks)", VerticalAlignment = VerticalAlignment.Center, Classes = { "muted" } });
-        Grid.SetColumn(_slTicks, 1);
-        slRow.Children.Add(_slTicks);
-
-        var addTarget = Ui.Button("Objetivo", MaterialIconKind.Plus, () => EditTemplate(t =>
-        {
-            if (t.Targets.Count >= 3) return;
-            int last = t.Targets.Count > 0 ? t.Targets.Max(x => x.Ticks) : t.StopTicks;
-            t.Targets.Add(new BracketTarget { Ticks = Math.Max(1, last * 2), Percent = 0 });
-            Rebalance(t);
-        }, rebuild: true));
-        ToolTip.SetTip(addTarget, "Hasta 3 objetivos parciales; los porcentajes se reparten la posición");
-
-        var apply = Ui.Button("Aplicar a la posición", MaterialIconKind.ShieldOutline, () => _ = BracketActionAsync(_active, b => b.ApplyTemplate(), "Poner el stop y los objetivos a la posición"));
-        ToolTip.SetTip(apply, "Reemplaza el stop y los objetivos de la posición abierta por los de la plantilla");
-
-        var content = Ui.V(10,
-            _bracketAuto,
-            slRow,
-            new TextBlock { Text = "Objetivos (ticks · % de la posición)", Classes = { "muted" } },
-            _targetRows,
-            Ui.H(8, addTarget, apply),
-            _beAfterTp1,
-            Ui.Faint("En el gráfico: arrastrá los botones SL / TP de la posición o de una orden pendiente para ponerlos a mano. Arrastrá desde la línea de la posición: hacia la ganancia crea un objetivo; hacia la pérdida, el stop."));
-        foreach (var tb in content.Children.OfType<TextBlock>()) tb.TextWrapping = TextWrapping.Wrap;
-        return new Expander
-        {
-            Header = Ui.H(8, Ui.Icon(MaterialIconKind.TargetVariant, 15), new TextBlock { Text = "Stop y objetivos (OCO)", VerticalAlignment = VerticalAlignment.Center }, _bracketSummary),
-            Content = content,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            IsExpanded = false,
-        };
-    }
-
-    /// <summary>Reparte el 100% entre los objetivos (el último se lleva el resto).</summary>
-    private static void Rebalance(BracketTemplate t)
-    {
-        if (t.Targets.Count == 0) return;
-        decimal each = Math.Floor(100m / t.Targets.Count);
-        for (int i = 0; i < t.Targets.Count; i++) t.Targets[i].Percent = i == t.Targets.Count - 1 ? 100 - each * (t.Targets.Count - 1) : each;
-    }
-
-    private void EditTemplate(Action<BracketTemplate> edit, bool rebuild = false)
-    {
-        if (_syncing || _template == null) return;
-        edit(_template);
-        _svc.Settings.Save();
-        if (rebuild) LoadTemplate();
-        else UpdateBracketSummary();
-    }
-
-    private void LoadTemplate()
-    {
-        var t = _template;
-        if (t == null) return;
-        _syncing = true;
-        _bracketAuto.IsChecked = t.Enabled;
-        _slTicks.Value = t.StopTicks;
-        _beAfterTp1.IsChecked = t.BreakevenAfterFirstTarget;
-        _targetRows.Children.Clear();
-        for (int i = 0; i < t.Targets.Count; i++)
-        {
-            var target = t.Targets[i];
-            var ticks = new NumericUpDown { Minimum = 1, Maximum = 100000, Increment = 1, FormatString = "0", Value = target.Ticks, MinWidth = 80 };
-            var pct = new NumericUpDown { Minimum = 1, Maximum = 100, Increment = 5, FormatString = "0", Value = target.Percent, MinWidth = 80 };
-            ticks.ValueChanged += (_, _) => EditTemplate(_ => target.Ticks = (int)(ticks.Value ?? 1));
-            pct.ValueChanged += (_, _) => EditTemplate(_ => target.Percent = pct.Value ?? 100);
-            var remove = Ui.IconButton(MaterialIconKind.Close, "Quitar este objetivo", () => EditTemplate(tt =>
-            {
-                tt.Targets.Remove(target);
-                Rebalance(tt);
-            }, rebuild: true), 14);
-            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,6,*,Auto") };
-            row.Children.Add(new TextBlock { Text = $"TP{i + 1}", Width = 34, VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeight.SemiBold });
-            Grid.SetColumn(ticks, 1);
-            row.Children.Add(ticks);
-            Grid.SetColumn(pct, 3);
-            row.Children.Add(pct);
-            Grid.SetColumn(remove, 4);
-            row.Children.Add(remove);
-            _targetRows.Children.Add(row);
-        }
-
-        _syncing = false;
-        UpdateBracketSummary();
-    }
-
-    private void UpdateBracketSummary()
-    {
-        var t = _template;
-        _bracketSummary.Text = t == null || !t.Enabled ? "" : $"· {t.StopTicks}t / {string.Join(" ", t.Targets.Select(x => x.Ticks + "t"))}";
     }
 
     // ===================================================================== enlace con el gráfico activo
@@ -558,45 +376,31 @@ public sealed partial class TradingView
 
         UpdatePanelTitles();
 
-        // el Chart Trader de la derecha sigue al gráfico activo
-        if (!ReferenceEquals(_dockedTrader?.Chart, tab))
+        // el Chart Trader de la derecha sigue al gráfico activo (reutiliza el control sin reconstruir el árbol UI)
+        if (_dockedTrader == null)
         {
             _dockedTrader = new ChartTraderPanel(this, tab, docked: true);
             _dockedTraderHost.Child = _dockedTrader;
         }
+        else if (!ReferenceEquals(_dockedTrader.Chart, tab))
+        {
+            _dockedTrader.Bind(tab);
+        }
 
         _dockedTrader.Rebind();
 
-        _syncing = true;
-        Ui.SyncAccounts(_accountBox, AccountOptions(tab, data), tab.AccountId);
-        _syncing = false;
-        _accountWarning.IsVisible = account.IsReal;
-        _accountWarning.Text = "Cuenta REAL: las órdenes van al mercado con tu dinero.";
-
-        // cantidades sugeridas según el instrumento
+        // cantidades sugeridas según el instrumento (para atajos qty-next / qty-prev)
         decimal step = data.Instrument.VolumeStep;
-        decimal[] presets = step >= 1 ? new[] { 1m, 2m, 3m, 5m, 10m } : new[] { step, step * 10, step * 100, step * 1000 }.Where(v => v > 0).ToArray();
-        _qtyPresets.Children.Clear();
-        foreach (var v in presets)
-        {
-            var b = new Button { Content = v.ToString("0.####", CultureInfo.InvariantCulture), Padding = new Thickness(7, 3), MinHeight = 26, FontSize = 11.5 };
-            b.Click += (_, _) => _qty.Value = v;
-            _qtyPresets.Children.Add(b);
-        }
+        _qtyPresetValues = step >= 1 ? new[] { 1m, 2m, 3m, 5m, 10m } : new[] { step, step * 10, step * 100, step * 1000 }.Where(v => v > 0).ToArray();
+        if (_qtyPresetValues.Length == 0) _qtyPresetValues = new[] { 1m };
+        if (tab.Quantity <= 0) tab.Quantity = _qtyPresetValues[0];
+        _activeQty = tab.Quantity;
 
-        _qty.Increment = Math.Max(step, 0.0001m);
-        _syncing = true;
-        if (tab.Quantity <= 0) tab.Quantity = presets[0];
-        _qty.Value = tab.Quantity;
-        _syncing = false;
-
-        _template = _svc.Settings.BracketTemplateFor(data.Instrument.Key);
-        LoadTemplate();
         _dom.InvalidateVisual();
         _tape.InvalidateVisual();
     }
 
-    private decimal Qty() => Math.Max(0, (decimal)(_qty.Value ?? 1));
+    private decimal Qty() => Math.Max(0, _activeQty);
 
     /// <summary>Cantidad para operar desde un gráfico: la de su Chart Trader.</summary>
     private decimal QtyOf(ChartTab? chart) => chart?.Quantity > 0 ? chart.Quantity : Qty();
@@ -624,7 +428,11 @@ public sealed partial class TradingView
         if (string.IsNullOrWhiteSpace(symbol) || symbol.Equals(chart.Symbol, StringComparison.OrdinalIgnoreCase))
         {
             chart.CrossSymbol = null;
-            chart.CrossData = null;
+            if (chart.CrossData != null)
+            {
+                _svc.Hub.Release(chart.CrossData);
+                chart.CrossData = null;
+            }
         }
         else
         {
@@ -636,8 +444,10 @@ public sealed partial class TradingView
                 return;
             }
 
+            var prevCross = chart.CrossData;
             chart.CrossSymbol = inst.Symbol;
             chart.CrossData = _svc.Open(chart.FeedId, inst);
+            if (prevCross != null) _svc.Hub.Release(prevCross);
         }
 
         ApplyTradingTarget(chart);
@@ -672,10 +482,7 @@ public sealed partial class TradingView
         // los dos paneles del mismo gráfico (el suyo y el de la derecha) muestran la misma cantidad
         chart.Trader?.SyncQuantity();
         if (ReferenceEquals(_dockedTrader?.Chart, chart)) _dockedTrader!.SyncQuantity();
-        if (!ReferenceEquals(chart, _active)) return;
-        _syncing = true;
-        _qty.Value = chart.Quantity;
-        _syncing = false;
+        if (ReferenceEquals(chart, _active)) _activeQty = chart.Quantity;
     }
 
     private ITradingAccount? Account => AccountOf(_active);
@@ -812,8 +619,8 @@ public sealed partial class TradingView
             case "qty-next":
             case "qty-prev":
             {
-                var values = _qtyPresets.Children.OfType<Button>().Select(b => decimal.Parse((string)b.Content!, CultureInfo.InvariantCulture)).ToList();
-                if (values.Count == 0) break;
+                var values = _qtyPresetValues;
+                if (values.Length == 0) break;
                 decimal q = QtyOf(chart);
                 decimal next = id == "qty-next" ? values.FirstOrDefault(v => v > q, values[^1]) : values.LastOrDefault(v => v < q, values[0]);
                 chart.Quantity = next;
@@ -1323,10 +1130,6 @@ public sealed partial class TradingView
 
     private void UpdateQuote(InstrumentData data)
     {
-        var inst = data.Instrument;
-        var book = data.Depth;
-        _buyPrice.Text = book.HasAsk ? inst.FormatPrice(inst.FromTicks(book.BestAskTicks)) : inst.FormatPrice(data.LastPrice);
-        _sellPrice.Text = book.HasBid ? inst.FormatPrice(inst.FromTicks(book.BestBidTicks)) : inst.FormatPrice(data.LastPrice);
         _toolbar.UpdateQuote();
     }
 
@@ -1344,31 +1147,6 @@ public sealed partial class TradingView
 
     internal void UpdatePosition()
     {
-        var acc = Account;
-        if (acc == null || _active?.Model == null) return;
-
-        // las cuentas de Rithmic aparecen cuando su sesión termina de conectarse
-        bool was = _syncing;
-        _syncing = true;
-        Ui.SyncAccounts(_accountBox, AccountOptions(_active, _active.Model.Data), _active.AccountId);
-        _syncing = was;
-        var pos = acc.Position;
-        int orders = acc.ActiveOrders.Count();
-        string brackets = "";
-        if (pos.Volume != 0)
-        {
-            var br = _svc.BracketsFor(acc);
-            var sl = br.StopLoss;
-            int tps = br.Targets.Count;
-            brackets = (sl != null ? $" · stop {_active.Model.Instrument.FormatPrice(sl.TriggerPrice)}" : " · sin stop") + (tps > 0 ? $" · {tps} objetivo{(tps > 1 ? "s" : "")}" : "");
-        }
-
-        ToolTip.SetTip(_positionText, null);
-        _positionText.Text = acc.LastError != null
-            ? "⚠ " + acc.LastError
-            : pos.Volume == 0
-                ? $"Sin posición · {orders} orden(es) activa(s)"
-                : $"{(pos.Volume > 0 ? "LARGO" : "CORTO")} {Math.Abs(pos.Volume)} @ {_active.Model.Instrument.FormatPrice(pos.AveragePrice)} · PnL {pos.UnrealizedPnL:+0.00;-0.00}{brackets}";
-        _positionText.Foreground = acc.LastError != null ? Brushes.OrangeRed : pos.Volume == 0 ? Ui.Text2 : pos.UnrealizedPnL >= 0 ? Ui.Up : Ui.Down;
+        // el Chart Trader activo ya refresca cuenta, posición, órdenes y PnL en Tick (4 Hz)
     }
 }

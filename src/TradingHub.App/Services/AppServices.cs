@@ -376,33 +376,21 @@ public sealed class AppSettings
 
     public static AppSettings Load()
     {
-        try
-        {
-            if (File.Exists(FilePath))
-            {
-                var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), Json) ?? new AppSettings();
-                s.Dom ??= new TradingHub.Charting.Dom.DomSettings();
-                s.Dom.Normalize();
-                s.Brackets ??= new();
-                s.Hotkeys ??= new();
-                s.DrawingDefaults ??= new();
-                return s;
-            }
-        }
-        catch
-        {
-            // archivo dañado: valores por defecto
-        }
-
-        return new AppSettings();
+        var s = TradingHub.Common.AtomicFile.TryReadWithBackup(FilePath, static json => JsonSerializer.Deserialize<AppSettings>(json, Json))
+                ?? new AppSettings();
+        s.Dom ??= new TradingHub.Charting.Dom.DomSettings();
+        s.Dom.Normalize();
+        s.Brackets ??= new();
+        s.Hotkeys ??= new();
+        s.DrawingDefaults ??= new();
+        return s;
     }
 
     public void Save()
     {
         try
         {
-            Directory.CreateDirectory(AppPaths.Root);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
+            TradingHub.Common.AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json), keepBackup: true);
         }
         catch (Exception ex)
         {
@@ -421,6 +409,14 @@ public sealed class AppServices
     private readonly Dictionary<string, ITradingAccount> _realBrokers = new();
     private readonly Dictionary<string, TradingHub.Feeds.Rithmic.RithmicTradingSession> _rithmicSessions = new();
     private readonly Dictionary<string, TradingHub.Feeds.Tradovate.TradovateTradingSession> _tradovateSessions = new();
+
+    /// <summary>Devuelve una sesión Tradovate ya iniciada sin abrir una nueva (para polling liviano como el menú de bandeja).</summary>
+    public TradingHub.Feeds.Tradovate.TradovateTradingSession? TryGetTradovateSession(ConnectionProfile p) =>
+        _tradovateSessions.TryGetValue(p.Id, out var s) ? s : null;
+
+    /// <summary>Devuelve una sesión Rithmic ya iniciada sin abrir una nueva (para polling liviano como el menú de bandeja).</summary>
+    public TradingHub.Feeds.Rithmic.RithmicTradingSession? TryGetRithmicSession(ConnectionProfile p) =>
+        _rithmicSessions.TryGetValue(p.Id, out var s) ? s : null;
 
     /// <summary>Cuentas de Tradovate de una conexión (sincroniza órdenes, posiciones y saldos en segundo plano).</summary>
     public TradingHub.Feeds.Tradovate.TradovateTradingSession TradovateSessionFor(ConnectionProfile p)
@@ -507,6 +503,8 @@ public sealed class AppServices
         Hub.RecordingRoot = AppPaths.Ticks;
         Hub.CompactRoot = AppPaths.TicksCompact;
         Hub.CompactMinutes = TradingHub.Data.CompactHistory.Granularities.Contains(Settings.CompactMinutes) ? Settings.CompactMinutes : 1;
+        Hub.CanEvict = CanEvictInstrument;
+        Hub.Evicted += OnInstrumentEvicted;
         KlineHistory.CacheRoot = AppPaths.Klines;
         // fotos del libro de órdenes (mapa de calor de liquidez), junto a los datos de mercado
         TradingHub.Data.LiquidityHistory.Root = DataLocation.Root;
@@ -566,6 +564,9 @@ public sealed class AppServices
 
     /// <summary>El servidor local: módulos web del Workbench (VPFM) y la API de datos de KVP.</summary>
     public Workbench.WorkbenchServer Workbench => _workbench ??= new Workbench.WorkbenchServer(this);
+
+    /// <summary>Servidor local del Workbench solo si ya fue iniciado (no dispara su creación).</summary>
+    internal Workbench.WorkbenchServer? ActiveWorkbench => _workbench;
     public ConnectionManager Connections { get; } = new();
     public MarketDataHub Hub { get; } = new();
 
@@ -652,6 +653,56 @@ public sealed class AppServices
         return Hub.GetOrStart(feed, feed.Instrument, preload);
     }
 
+    private bool CanEvictInstrument(InstrumentData data)
+    {
+        string key = data.Instrument.Key;
+        foreach (var r in Runners)
+        {
+            if ((r.IsRunning || r.HasWorkingOrders || r.Ledger.Position != 0) &&
+                (r.Instrument.Key == key || r.ExecInstrument.Key == key))
+                return false;
+        }
+
+        if (_simBrokers.TryGetValue(key, out var sb) && (sb.Position?.Volume != 0 || sb.ActiveOrders.Any()))
+            return false;
+        foreach (var rb in _realBrokers.Values)
+        {
+            if (rb.Instrument.Key == key && (rb.Position.Volume != 0 || rb.ActiveOrders.Any()))
+                return false;
+        }
+
+        return true;
+    }
+
+    private void OnInstrumentEvicted(InstrumentData data)
+    {
+        string key = data.Instrument.Key;
+        if (_simBrokers.TryGetValue(key, out var sb) && ReferenceEquals(sb.Data, data))
+        {
+            _simBrokers.Remove(key);
+            if (_brackets.Remove(sb, out var bm)) (bm as IDisposable)?.Dispose();
+            sb.Dispose();
+        }
+
+        foreach (var kv in _realBrokers.Where(kv => kv.Value.Instrument.Key == key).ToList())
+        {
+            bool stale = kv.Value switch
+            {
+                BinanceBroker bb => ReferenceEquals(bb.Data, data),
+                TradingHub.Feeds.Bybit.BybitBroker by => ReferenceEquals(by.Data, data),
+                TradingHub.Feeds.Rithmic.RithmicBroker rb => ReferenceEquals(rb.Data, data),
+                TradingHub.Feeds.Tradovate.TradovateBroker tb => ReferenceEquals(tb.Data, data),
+                _ => false,
+            };
+            if (stale)
+            {
+                _realBrokers.Remove(kv.Key);
+                if (_brackets.Remove(kv.Value, out var bm)) (bm as IDisposable)?.Dispose();
+                (kv.Value as IDisposable)?.Dispose();
+            }
+        }
+    }
+
     public SimBroker SimBrokerFor(InstrumentData data)
     {
         if (!_simBrokers.TryGetValue(data.Instrument.Key, out var b))
@@ -661,6 +712,10 @@ public sealed class AppServices
             var inst = data.Instrument;
             b.NewMyTrade += t => Journal.Add(AccountCenter.SimId, new AccountFill(Guid.NewGuid().ToString("N"), t.Time, inst.Symbol,
                 t.OrderDirection == OrderDirections.Buy, t.Volume, t.Price, inst.PointValue > 0 ? inst.PointValue : 1, t.Commission, t.Order?.Id.ToString() ?? ""));
+        }
+        else if (!ReferenceEquals(b.Data, data))
+        {
+            b.Rebind(data);
         }
 
         return b;
@@ -735,7 +790,18 @@ public sealed class AppServices
     {
         if (accountId == "sim") return SimBrokerFor(data);
         string key = accountId + "|" + data.Instrument.Key;
-        if (_realBrokers.TryGetValue(key, out var b)) return b;
+        if (_realBrokers.TryGetValue(key, out var b))
+        {
+            switch (b)
+            {
+                case BinanceBroker bb when !ReferenceEquals(bb.Data, data): bb.RebindData(data); break;
+                case TradingHub.Feeds.Bybit.BybitBroker by when !ReferenceEquals(by.Data, data): by.RebindData(data); break;
+                case TradingHub.Feeds.Rithmic.RithmicBroker rb when !ReferenceEquals(rb.Data, data): rb.RebindData(data); break;
+                case TradingHub.Feeds.Tradovate.TradovateBroker tb when !ReferenceEquals(tb.Data, data): tb.RebindData(data); break;
+            }
+
+            return b;
+        }
         if (accountId.StartsWith("tradovate|", StringComparison.Ordinal))
         {
             var parts = accountId.Split('|');
@@ -789,6 +855,10 @@ public sealed class AppServices
             SaveLiveState();
             _closingDown = true;
             TradingHub.Strategies.LiveStrategyRunner.Started -= OnRunnerStarted;
+            _live?.RiskAgent.CancelAll();
+            ClaudeCodeBridge.CancelAllActive();
+            Views.WorkbenchWindows.CloseAll();
+            Scripts?.Dispose();
             Sleep.Dispose();
             foreach (var r in Runners) r.Stop(flatten: false);
             foreach (var b in _realBrokers.Values) (b as IDisposable)?.Dispose();
@@ -804,6 +874,8 @@ public sealed class AppServices
                 // cerrando
             }
 
+            Services.Workbench.KlineBridge.DisposeFallback();
+            TradingHub.Indicators.ResultCache.Flush(2000);
             TradingHub.Compute.GpuCompute.Dispose();
             Hub.Dispose();
             Connections.DisposeAll();

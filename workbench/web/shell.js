@@ -37,7 +37,7 @@ const $ = s => document.querySelector(s);
 const readJson = (k, d) => { try { return Object.assign({}, d, JSON.parse(localStorage.getItem(k) || '{}')); } catch { return Object.assign({}, d); } };
 const writeJson = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* 存储不可用就只在本次有效 */ } };
 
-const shell = readJson(SHELL_KEY, { last: 'flowmap', start: 'last', hidden: [], saver: false });
+const shell = readJson(SHELL_KEY, { last: 'flowmap', start: 'last', hidden: [], saver: true });
 const prefs = readJson(PREFS_KEY, { updown: 'green-up', link: true });
 const frames = new Map();
 let current = null;

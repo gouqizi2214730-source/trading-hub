@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using TradingHub.Common.Logging;
 
 namespace TradingHub.App.Services.Workbench;
@@ -8,8 +9,14 @@ namespace TradingHub.App.Services.Workbench;
 public sealed class FlowMapSidecar : IDisposable
 {
     private readonly AppServices _svc;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _startSync = new();
+    private readonly object _logSync = new();
     private Process? _proc;
+    private StreamWriter? _logWriter;
+    private Task<bool>? _bootTask;
+    private CancellationTokenSource _disposeCts = new();
+    private nint _jobHandle;
+    private volatile bool _disposed;
     private readonly HttpClient _probe = new(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
 
     public FlowMapSidecar(AppServices svc) => _svc = svc;
@@ -30,7 +37,17 @@ public sealed class FlowMapSidecar : IDisposable
     public int Port { get; private set; }
     public string BaseUrl => "http" + "://127.0.0.1:" + Port;
     public string? LastError { get; private set; }
-    public bool Running => _proc is { HasExited: false };
+    public bool Running
+    {
+        get
+        {
+            var p = Volatile.Read(ref _proc);
+            if (p == null) return false;
+            try { return !p.HasExited; }
+            catch (ObjectDisposedException) { return false; }
+            catch (InvalidOperationException) { return false; }
+        }
+    }
 
     public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromMinutes(15);
     public DateTime LastActivityUtc { get; private set; } = DateTime.UtcNow;
@@ -55,11 +72,30 @@ public sealed class FlowMapSidecar : IDisposable
         return port;
     }
 
+    /// <summary>
+    /// Asegura que el sidecar esté arrancado. El arranque corre desacoplado del <paramref name="ct"/> del pedido HTTP:
+    /// si un pedido cancela tras 4 s, el sidecar NO se mata ni se reinicia — sigue arrancando y queda listo para el siguiente.
+    /// </summary>
     public async Task<bool> EnsureAsync(CancellationToken ct)
     {
         Touch();
+        if (_disposed) return false;
         if (Running && await HealthyAsync().ConfigureAwait(false)) return true;
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
+
+        Task<bool> boot;
+        lock (_startSync)
+        {
+            if (_disposed) return false;
+            if (_bootTask == null || _bootTask.IsCompleted)
+                _bootTask = BootCoreAsync(_disposeCts.Token);
+            boot = _bootTask;
+        }
+
+        return await boot.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> BootCoreAsync(CancellationToken ct)
+    {
         try
         {
             if (Running && await HealthyAsync().ConfigureAwait(false)) return true;
@@ -96,20 +132,48 @@ public sealed class FlowMapSidecar : IDisposable
             psi.Environment["no_proxy"] = "localhost,127.0.0.1,::1";
             var log = Path.Combine(data, "flowmap-server.log");
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            var writer = TextWriter.Synchronized(new StreamWriter(log, append: false) { AutoFlush = true });
-            proc.OutputDataReceived += (_, e) =>
+            lock (_logSync)
             {
-                if (e.Data != null) writer.WriteLine(e.Data);
-            };
-            proc.ErrorDataReceived += (_, e) =>
+                _logWriter?.Dispose();
+                _logWriter = new StreamWriter(log, append: false) { AutoFlush = true };
+            }
+
+            void WriteLog(string? line)
             {
-                if (e.Data != null) writer.WriteLine(e.Data);
-            };
-            proc.Exited += (_, _) => writer.Dispose();
+                if (line == null) return;
+                lock (_logSync)
+                {
+                    try { _logWriter?.WriteLine(line); }
+                    catch { /* stream closed during shutdown */ }
+                }
+            }
+
+            proc.OutputDataReceived += (_, e) => WriteLog(e.Data);
+            proc.ErrorDataReceived += (_, e) => WriteLog(e.Data);
             proc.Start();
+            bool abortedAfterStart = false;
+            lock (_startSync)
+            {
+                if (_disposed)
+                {
+                    abortedAfterStart = true;
+                }
+                else
+                {
+                    AttachToWindowsJobLocked(proc);
+                    Volatile.Write(ref _proc, proc);
+                }
+            }
+
+            if (abortedAfterStart)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                try { proc.Dispose(); } catch { }
+                return false;
+            }
+
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
-            _proc = proc;
             Touch();
             this.LogInfo($"Motor del mapa de calor arrancando en {BaseUrl}");
             for (int i = 0; i < 180 && !ct.IsCancellationRequested; i++)
@@ -117,6 +181,7 @@ public sealed class FlowMapSidecar : IDisposable
                 if (proc.HasExited)
                 {
                     LastError = $"El motor del mapa de calor se cerró al arrancar (código {proc.ExitCode}; ver {log})";
+                    Stop();
                     return false;
                 }
 
@@ -131,16 +196,17 @@ public sealed class FlowMapSidecar : IDisposable
             }
 
             LastError = "El motor del mapa de calor no respondió a tiempo";
+            Stop();
             return false;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception ex)
         {
             LastError = ex.Message;
             return false;
-        }
-        finally
-        {
-            _gate.Release();
         }
     }
 
@@ -161,24 +227,128 @@ public sealed class FlowMapSidecar : IDisposable
     private void Stop()
     {
         var p = Interlocked.Exchange(ref _proc, null);
-        if (p == null) return;
-        try
+        if (p != null)
         {
-            if (!p.HasExited) p.Kill(entireProcessTree: true);
+            try
+            {
+                if (!p.HasExited)
+                {
+                    p.Kill(entireProcessTree: true);
+                    p.WaitForExit(1500);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                p.Dispose();
+            }
         }
-        catch
+
+        lock (_logSync)
         {
-        }
-        finally
-        {
-            p.Dispose();
+            try { _logWriter?.Dispose(); } catch { }
+            _logWriter = null;
         }
     }
 
     public void Dispose()
     {
+        lock (_startSync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { _disposeCts.Cancel(); } catch { }
+            CloseWindowsJobLocked();
+        }
+
         Stop();
         _probe.Dispose();
-        _gate.Dispose();
+    }
+
+    // ---- Windows Job Object (kill-on-close so crashed KVP never orphans Python sidecar)
+    private void AttachToWindowsJobLocked(Process proc)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            if (_jobHandle == 0)
+            {
+                nint job = CreateJobObjectW(0, null);
+                if (job == 0) return;
+                var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+                {
+                    BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags = 0x2000 /* JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE */ }
+                };
+                int len = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+                if (!SetInformationJobObject(job, 9 /* JobObjectExtendedLimitInformation */, ref info, (uint)len))
+                {
+                    CloseHandle(job);
+                    return;
+                }
+
+                _jobHandle = job;
+            }
+
+            AssignProcessToJobObject(_jobHandle, proc.Handle);
+        }
+        catch
+        {
+            // best effort on restricted environments
+        }
+    }
+
+    private void CloseWindowsJobLocked()
+    {
+        nint job = Interlocked.Exchange(ref _jobHandle, 0);
+        if (job != 0)
+        {
+            try { CloseHandle(job); } catch { }
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint CreateJobObjectW(nint lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(nint hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(nint hJob, nint hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(nint hObject);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public nuint MinimumWorkingSetSize;
+        public nuint MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public nuint Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public nuint ProcessMemoryLimit;
+        public nuint JobMemoryLimit;
+        public nuint PeakProcessMemoryUsed;
+        public nuint PeakJobMemoryUsed;
     }
 }

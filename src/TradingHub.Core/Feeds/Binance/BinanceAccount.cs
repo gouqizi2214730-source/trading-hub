@@ -37,7 +37,7 @@ public sealed record BinanceBalance(string Asset, decimal Wallet, decimal Availa
 
 public sealed record BinancePosition(string Symbol, decimal Quantity, decimal EntryPrice, decimal UnrealizedPnl, decimal Leverage);
 
-public sealed record BinanceOpenOrder(long OrderId, string Symbol, string Side, string Type, decimal Price, decimal StopPrice, decimal Quantity, decimal Executed, string Status, bool ReduceOnly = false);
+public sealed record BinanceOpenOrder(long OrderId, string Symbol, string Side, string Type, decimal Price, decimal StopPrice, decimal Quantity, decimal Executed, string Status, bool ReduceOnly = false, string ClientOrderId = "");
 
 /// <summary>
 /// API privada de Binance (firmada con HMAC-SHA256): saldos, posiciones y órdenes.
@@ -151,11 +151,19 @@ public sealed class BinanceAccountClient : IDisposable
         return doc.RootElement.EnumerateArray().Select(o => new BinanceOpenOrder(
             o.GetProperty("orderId").GetInt64(), symbol, o.GetProperty("side").GetString()!, o.GetProperty("type").GetString()!,
             D(o, "price"), D(o, "stopPrice"), D(o, "origQty"), D(o, "executedQty"), o.GetProperty("status").GetString()!,
-            o.TryGetProperty("reduceOnly", out var ro) && ro.ValueKind == System.Text.Json.JsonValueKind.True)).ToList();
+            o.TryGetProperty("reduceOnly", out var ro) && ro.ValueKind == System.Text.Json.JsonValueKind.True,
+            o.TryGetProperty("clientOrderId", out var cid) && cid.ValueKind == JsonValueKind.String ? cid.GetString() ?? "" : "")).ToList();
     }
 
     /// <summary>Envía una orden. type: MARKET, LIMIT o STOP_MARKET (futuros) / STOP_LOSS (spot).</summary>
-    public async Task<long> PlaceOrderAsync(string symbol, OrderDirections dir, OrderTypes type, decimal qty, decimal price, bool reduceOnly, CancellationToken ct)
+    public async Task<long> PlaceOrderAsync(string symbol, OrderDirections dir, OrderTypes type, decimal qty, decimal price, bool reduceOnly, CancellationToken ct, string? clientOrderId = null)
+    {
+        var r = await PlaceOrderDetailedAsync(symbol, dir, type, qty, price, reduceOnly, clientOrderId, ct).ConfigureAwait(false);
+        return r.OrderId;
+    }
+
+    public async Task<(long OrderId, string Status, decimal Executed, decimal AvgPrice)> PlaceOrderDetailedAsync(
+        string symbol, OrderDirections dir, OrderTypes type, decimal qty, decimal price, bool reduceOnly, string? clientOrderId, CancellationToken ct)
     {
         var sb = new StringBuilder($"symbol={symbol}&side={(dir == OrderDirections.Buy ? "BUY" : "SELL")}&quantity={Fmt(qty)}");
         switch (type)
@@ -174,8 +182,20 @@ public sealed class BinanceAccountClient : IDisposable
         }
 
         if (reduceOnly && _s.Futures) sb.Append("&reduceOnly=true");
+        if (!string.IsNullOrEmpty(clientOrderId)) sb.Append($"&newClientOrderId={Uri.EscapeDataString(clientOrderId)}");
         using var doc = await SignedAsync(HttpMethod.Post, P("/fapi/v1/order", "/api/v3/order"), sb.ToString(), ct).ConfigureAwait(false);
-        return doc.RootElement.GetProperty("orderId").GetInt64();
+        var r = doc.RootElement;
+        long orderId = r.GetProperty("orderId").GetInt64();
+        string status = r.TryGetProperty("status", out var st) ? st.GetString() ?? "" : "";
+        decimal executed = D(r, "executedQty");
+        decimal avg = D(r, "avgPrice");
+        if (avg <= 0 && executed > 0)
+        {
+            decimal quote = D(r, "cummulativeQuoteQty");
+            if (quote > 0) avg = quote / executed;
+        }
+
+        return (orderId, status, executed, avg);
     }
 
     public async Task CancelOrderAsync(string symbol, long orderId, CancellationToken ct)
@@ -186,6 +206,29 @@ public sealed class BinanceAccountClient : IDisposable
     public async Task CancelAllAsync(string symbol, CancellationToken ct)
     {
         using var _ = await SignedAsync(HttpMethod.Delete, P("/fapi/v1/allOpenOrders", "/api/v3/openOrders"), $"symbol={symbol}", ct).ConfigureAwait(false);
+    }
+
+    public async Task<(string Status, decimal Executed, decimal AvgPrice)?> GetOrderStatusAsync(string symbol, long orderId, CancellationToken ct)
+    {
+        try
+        {
+            using var doc = await SignedAsync(HttpMethod.Get, P("/fapi/v1/order", "/api/v3/order"), $"symbol={symbol}&orderId={orderId}", ct).ConfigureAwait(false);
+            var r = doc.RootElement;
+            string status = r.TryGetProperty("status", out var st) ? st.GetString() ?? "" : "";
+            decimal executed = D(r, "executedQty");
+            decimal avg = D(r, "avgPrice");
+            if (avg <= 0 && executed > 0)
+            {
+                decimal quote = D(r, "cummulativeQuoteQty");
+                if (quote > 0) avg = quote / executed;
+            }
+
+            return (status, executed, avg);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>Prueba la conexión: hora del servidor y, si hay claves, el saldo.</summary>
@@ -218,10 +261,15 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
 {
     private readonly BinanceAccountClient _client;
     private readonly BinanceAccountSettings _settings;
-    private readonly InstrumentData _data;
+    private InstrumentData _data;
     private readonly CancellationTokenSource _cts = new();
+    private readonly object _gate = new();
     private List<Order> _orders = new();
     private readonly Dictionary<long, long> _exchangeIds = new();
+    private readonly Dictionary<long, Order> _byExchangeId = new();
+    private readonly Dictionary<string, Order> _byClientId = new(StringComparer.Ordinal);
+    private readonly Dictionary<long, string> _clientIdByOrder = new();
+    private readonly HashSet<Order> _pendingSend = new(ReferenceEqualityComparer.Instance);
 
     public BinanceBroker(InstrumentData data, BinanceAccountSettings settings, string name)
     {
@@ -233,10 +281,14 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
         _ = Task.Run(PollLoop);
     }
 
+    public InstrumentData Data => Volatile.Read(ref _data);
+
+    public void RebindData(InstrumentData data) => Volatile.Write(ref _data, data);
+
     public string Name { get; }
     public bool IsReal => !_settings.Testnet;
-    public decimal LastPrice => _data.LastPrice;
-    public Instrument Instrument => _data.Instrument;
+    public decimal LastPrice => Volatile.Read(ref _data).LastPrice;
+    public Instrument Instrument => Volatile.Read(ref _data).Instrument;
     public Position Position { get; }
     public IEnumerable<Order> ActiveOrders => _orders;
     public string? LastError { get; private set; }
@@ -252,33 +304,84 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
             try
             {
                 var open = await _client.GetOpenOrdersAsync(Instrument.Symbol, _cts.Token).ConfigureAwait(false);
-                var orders = open.Select(o =>
+                var gone = new List<(Order Order, long ExchangeId)>();
+                lock (_gate)
                 {
-                    var type = o.Type.Contains("STOP") ? OrderTypes.Stop : o.Type == "MARKET" ? OrderTypes.Market : OrderTypes.Limit;
-                    var ord = new Order
+                    var seen = new HashSet<Order>(ReferenceEqualityComparer.Instance);
+                    foreach (var o in open)
                     {
-                        ExchangeOrderId = o.OrderId.ToString(CultureInfo.InvariantCulture),
-                        Direction = o.Side == "BUY" ? OrderDirections.Buy : OrderDirections.Sell,
-                        Type = type,
-                        Price = o.Price,
-                        TriggerPrice = o.StopPrice,
-                        QuantityToFill = o.Quantity,
-                        Unfilled = o.Quantity - o.Executed,
-                        State = OrderStates.Active,
-                        Status = o.Executed > 0 ? OrderStatus.PartlyFilled : OrderStatus.Placed,
-                        ReduceOnly = o.ReduceOnly,
-                    };
-                    _exchangeIds[ord.Id] = o.OrderId;
-                    return ord;
-                }).ToList();
-                _orders = orders;
+                        var type = o.Type.Contains("STOP") ? OrderTypes.Stop : o.Type == "MARKET" ? OrderTypes.Market : OrderTypes.Limit;
+                        Order? ord = null;
+                        if (o.ClientOrderId.Length > 0) _byClientId.TryGetValue(o.ClientOrderId, out ord);
+                        if (ord == null) _byExchangeId.TryGetValue(o.OrderId, out ord);
+                        if (ord == null) ord = new Order { Comment = "Binance", Time = DateTime.UtcNow };
+                        _byExchangeId[o.OrderId] = ord;
+
+                        ord.ExchangeOrderId = o.OrderId.ToString(CultureInfo.InvariantCulture);
+                        ord.Direction = o.Side == "BUY" ? OrderDirections.Buy : OrderDirections.Sell;
+                        ord.Type = type;
+                        ord.Price = o.Price;
+                        ord.TriggerPrice = o.StopPrice > 0 ? o.StopPrice : o.Price;
+                        ord.QuantityToFill = o.Quantity;
+                        ord.Unfilled = Math.Max(0, o.Quantity - o.Executed);
+                        ord.State = OrderStates.Active;
+                        ord.Status = o.Executed > 0 ? OrderStatus.PartlyFilled : OrderStatus.Placed;
+                        ord.ReduceOnly = o.ReduceOnly;
+                        _exchangeIds[ord.Id] = o.OrderId;
+                        _pendingSend.Remove(ord);
+                        seen.Add(ord);
+                    }
+
+                    foreach (var prev in _orders)
+                    {
+                        if (!seen.Contains(prev) && !_pendingSend.Contains(prev) && long.TryParse(prev.ExchangeOrderId, out var exId))
+                            gone.Add((prev, exId));
+                    }
+
+                    _orders = seen.Concat(_pendingSend.Where(x => x.State == OrderStates.Active)).ToList();
+                }
+
+                foreach (var (ord, exId) in gone)
+                {
+                    var res = await _client.GetOrderStatusAsync(Instrument.Symbol, exId, _cts.Token).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        if (res is { } r)
+                        {
+                            ord.Unfilled = Math.Max(0, ord.QuantityToFill - r.Executed);
+                            if (r.AvgPrice > 0) ord.AverageFillPrice = r.AvgPrice;
+                            if (r.Status is "NEW" or "PARTIALLY_FILLED")
+                            {
+                                ord.State = OrderStates.Active;
+                                ord.Status = r.Executed > 0 ? OrderStatus.PartlyFilled : OrderStatus.Placed;
+                                if (!_orders.Contains(ord)) _orders = _orders.Append(ord).ToList();
+                                continue;
+                            }
+
+                            ord.State = r.Status is "REJECTED" ? OrderStates.Failed : OrderStates.Done;
+                            ord.Status = r.Status switch
+                            {
+                                "FILLED" => OrderStatus.Filled,
+                                "REJECTED" => OrderStatus.Rejected,
+                                "CANCELED" or "EXPIRED" or "EXPIRED_IN_MATCH" => OrderStatus.Canceled,
+                                _ => ord.Unfilled == 0 ? OrderStatus.Filled : OrderStatus.Canceled,
+                            };
+                        }
+                        else
+                        {
+                            ord.State = OrderStates.Done;
+                            ord.Status = ord.Unfilled == 0 ? OrderStatus.Filled : OrderStatus.Canceled;
+                        }
+
+                        if (ord.Status == OrderStatus.Filled) ord.Unfilled = 0;
+                        RemoveTrackedLocked(ord, exId);
+                    }
+                }
 
                 if (_settings.Futures)
                 {
                     var pos = (await _client.GetPositionsAsync(_cts.Token).ConfigureAwait(false)).FirstOrDefault(p => p.Symbol == Instrument.Symbol);
-                    Position.Volume = pos?.Quantity ?? 0;
-                    Position.AveragePrice = pos?.EntryPrice ?? 0;
-                    Position.UnrealizedPnL = pos?.UnrealizedPnl ?? 0;
+                    Position.Update(pos?.Quantity ?? 0, pos?.EntryPrice ?? 0, pos?.UnrealizedPnl ?? 0);
                 }
 
                 LastError = null;
@@ -299,19 +402,92 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
         }
     }
 
+    private void RemoveTrackedLocked(Order ord, long exId)
+    {
+        if (_byExchangeId.TryGetValue(exId, out var cur) && ReferenceEquals(cur, ord))
+            _byExchangeId.Remove(exId);
+        _exchangeIds.Remove(ord.Id);
+        if (_clientIdByOrder.Remove(ord.Id, out var cid))
+            _byClientId.Remove(cid);
+    }
+
     private Order Send(OrderDirections dir, OrderTypes type, decimal qty, decimal price, string comment, bool reduceOnly = false)
     {
         var order = new Order { Direction = dir, Type = type, QuantityToFill = qty, Unfilled = qty, Price = price, TriggerPrice = price, Comment = comment, State = OrderStates.Active, Status = OrderStatus.Placed, ReduceOnly = reduceOnly };
+        string clientId = $"th-{order.Id}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() % 1_000_000}";
+        lock (_gate)
+        {
+            _byClientId[clientId] = order;
+            _clientIdByOrder[order.Id] = clientId;
+            _pendingSend.Add(order);
+            if (type != OrderTypes.Market) _orders = _orders.Append(order).ToList();
+        }
+
         _ = Task.Run(async () =>
         {
             try
             {
-                long id = await _client.PlaceOrderAsync(Instrument.Symbol, dir, type, qty, Instrument.RoundPrice(price), reduceOnly, _cts.Token).ConfigureAwait(false);
-                order.ExchangeOrderId = id.ToString(CultureInfo.InvariantCulture);
+                var placed = await _client.PlaceOrderDetailedAsync(Instrument.Symbol, dir, type, qty, Instrument.RoundPrice(price), reduceOnly, clientId, _cts.Token).ConfigureAwait(false);
+                long id = placed.OrderId;
+                bool immediateTerminal = placed.Status is "FILLED" or "REJECTED" or "CANCELED" or "EXPIRED" or "EXPIRED_IN_MATCH";
+                lock (_gate)
+                {
+                    order.ExchangeOrderId = id.ToString(CultureInfo.InvariantCulture);
+                    _exchangeIds[order.Id] = id;
+                    _byExchangeId[id] = order;
+                    _pendingSend.Remove(order);
+                    if (placed.Executed > 0) order.Unfilled = Math.Max(0, order.QuantityToFill - placed.Executed);
+                    if (placed.AvgPrice > 0) order.AverageFillPrice = placed.AvgPrice;
+
+                    if (immediateTerminal)
+                    {
+                        ApplyTerminalLocked(order, id, placed.Status);
+                    }
+                    else if (type == OrderTypes.Market && !_orders.Contains(order))
+                    {
+                        _orders = _orders.Append(order).ToList();
+                    }
+                }
+
+                if (type == OrderTypes.Market && !immediateTerminal)
+                {
+                    var res = await _client.GetOrderStatusAsync(Instrument.Symbol, id, _cts.Token).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        if (res is { } r)
+                        {
+                            order.Unfilled = Math.Max(0, order.QuantityToFill - r.Executed);
+                            if (r.AvgPrice > 0) order.AverageFillPrice = r.AvgPrice;
+                            if (r.Status is "FILLED" or "REJECTED" or "CANCELED" or "EXPIRED" or "EXPIRED_IN_MATCH")
+                            {
+                                ApplyTerminalLocked(order, id, r.Status);
+                            }
+                            else
+                            {
+                                order.State = OrderStates.Active;
+                                order.Status = r.Executed > 0 ? OrderStatus.PartlyFilled : OrderStatus.Placed;
+                                if (!_orders.Contains(order)) _orders = _orders.Append(order).ToList();
+                            }
+                        }
+                        else if (!_orders.Contains(order))
+                        {
+                            // mantener en _orders para que PollLoop resuelva el estado final en la próxima vuelta
+                            _orders = _orders.Append(order).ToList();
+                        }
+                    }
+                }
+
                 LastError = null;
             }
             catch (Exception ex)
             {
+                lock (_gate)
+                {
+                    _pendingSend.Remove(order);
+                    _orders = _orders.Where(o => !ReferenceEquals(o, order)).ToList();
+                    if (_clientIdByOrder.Remove(order.Id, out var cid)) _byClientId.Remove(cid);
+                }
+
                 order.State = OrderStates.Failed;
                 order.Status = OrderStatus.Rejected;
                 LastError = ex.Message;
@@ -320,6 +496,20 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
             Changed?.Invoke();
         });
         return order;
+    }
+
+    private void ApplyTerminalLocked(Order order, long id, string status)
+    {
+        order.State = status is "REJECTED" ? OrderStates.Failed : OrderStates.Done;
+        order.Status = status switch
+        {
+            "FILLED" => OrderStatus.Filled,
+            "REJECTED" => OrderStatus.Rejected,
+            _ => OrderStatus.Canceled,
+        };
+        if (order.Status == OrderStatus.Filled) order.Unfilled = 0;
+        _orders = _orders.Where(o => !ReferenceEquals(o, order)).ToList();
+        RemoveTrackedLocked(order, id);
     }
 
     public Order Market(OrderDirections dir, decimal qty, string comment = "") => Send(dir, OrderTypes.Market, qty, 0, comment);
@@ -339,7 +529,12 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
 
     public void Cancel(Order order)
     {
-        if (!long.TryParse(order.ExchangeOrderId, out var id) && !_exchangeIds.TryGetValue(order.Id, out id)) return;
+        long id;
+        lock (_gate)
+        {
+            if (!long.TryParse(order.ExchangeOrderId, out id) && !_exchangeIds.TryGetValue(order.Id, out id)) return;
+        }
+
         _ = Task.Run(async () =>
         {
             try { await _client.CancelOrderAsync(Instrument.Symbol, id, _cts.Token).ConfigureAwait(false); }
@@ -350,7 +545,9 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
 
     public void CancelAt(decimal price)
     {
-        foreach (var o in _orders.Where(o => (o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price) == price).ToList()) Cancel(o);
+        List<Order> toCancel;
+        lock (_gate) toCancel = _orders.Where(o => (o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price) == price).ToList();
+        foreach (var o in toCancel) Cancel(o);
     }
 
     public void CancelAll() => _ = Task.Run(async () =>
@@ -364,10 +561,29 @@ public sealed class BinanceBroker : ITradingAccount, IDisposable
 
     public void Flatten()
     {
-        CancelAll();
-        var q = Position.Volume;
-        if (q > 0) Send(OrderDirections.Sell, OrderTypes.Market, q, 0, "Cerrar", reduceOnly: true);
-        else if (q < 0) Send(OrderDirections.Buy, OrderTypes.Market, -q, 0, "Cerrar", reduceOnly: true);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _client.CancelAllAsync(Instrument.Symbol, _cts.Token).ConfigureAwait(false);
+                if (_settings.Futures)
+                {
+                    var pos = (await _client.GetPositionsAsync(_cts.Token).ConfigureAwait(false)).FirstOrDefault(p => p.Symbol == Instrument.Symbol);
+                    Position.Update(pos?.Quantity ?? 0, pos?.EntryPrice ?? 0, pos?.UnrealizedPnl ?? 0);
+                }
+
+                var q = Position.Volume;
+                if (q > 0) await _client.PlaceOrderAsync(Instrument.Symbol, OrderDirections.Sell, OrderTypes.Market, q, 0, reduceOnly: _settings.Futures, _cts.Token).ConfigureAwait(false);
+                else if (q < 0) await _client.PlaceOrderAsync(Instrument.Symbol, OrderDirections.Buy, OrderTypes.Market, -q, 0, reduceOnly: _settings.Futures, _cts.Token).ConfigureAwait(false);
+                LastError = null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                LastError = ex.Message;
+            }
+
+            Changed?.Invoke();
+        });
     }
 
     public void Reverse()

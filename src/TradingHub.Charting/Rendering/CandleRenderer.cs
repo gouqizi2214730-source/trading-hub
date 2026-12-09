@@ -4,11 +4,23 @@ using TradingHub.Indicators;
 namespace TradingHub.Charting.Rendering;
 
 /// <summary>Velas, barras OHLC y línea.</summary>
-internal sealed class CandleRenderer
+internal sealed class CandleRenderer : IDisposable
 {
     private readonly SKPaint _fill = new() { IsAntialias = false, Style = SKPaintStyle.Fill };
     private readonly SKPaint _stroke = new() { IsAntialias = false, Style = SKPaintStyle.Stroke, StrokeWidth = 1 };
     private readonly SKPaint _line = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, StrokeJoin = SKStrokeJoin.Round };
+    private readonly SKPath _linePath = new();
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _fill.Dispose();
+        _stroke.Dispose();
+        _line.Dispose();
+        _linePath.Dispose();
+    }
 
     public void Render(SKCanvas canvas, ChartModel model, ChartLayout layout, PanelLayout main, ChartStyle style, Dictionary<int, SKColor>? paintBars)
     {
@@ -18,18 +30,18 @@ internal sealed class CandleRenderer
 
         if (style == ChartStyle.Line)
         {
-            using var path = new SKPath();
+            _linePath.Rewind();
             bool first = true;
             for (int i = Math.Max(0, layout.FirstVisible); i <= Math.Min(layout.LastVisible, series.Count - 1); i++)
             {
                 var c = series[i];
                 float x = layout.CenterX(i), y = main.Y(series.TicksToPrice(c.CloseTicks));
-                if (first) { path.MoveTo(x, y); first = false; }
-                else path.LineTo(x, y);
+                if (first) { _linePath.MoveTo(x, y); first = false; }
+                else _linePath.LineTo(x, y);
             }
 
             _line.Color = t.DrawingDefault;
-            canvas.DrawPath(path, _line);
+            canvas.DrawPath(_linePath, _line);
             return;
         }
 

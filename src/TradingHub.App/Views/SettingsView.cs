@@ -338,7 +338,7 @@ internal sealed class SettingsView : UserControl, IPage
     private void ShowAlertLog()
     {
         var list = new StackPanel { Spacing = 4, Margin = new Thickness(14) };
-        foreach (var ev in _svc.Alerts.Recent.AsEnumerable().Reverse().Take(200))
+        foreach (var ev in _svc.Alerts.RecentSnapshot().AsEnumerable().Reverse().Take(200))
             list.Children.Add(new TextBlock
             {
                 Text = $"{ev.TimeUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}  [{AlertCenter.KindName(ev.Kind)}]  {(ev.Instrument.Length > 0 ? ev.Instrument + " · " : "")}{ev.Source}: {ev.Message}",

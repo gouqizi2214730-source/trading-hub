@@ -162,7 +162,7 @@ public static class PortfolioAnalyzer
             res.Equity.Add(new EquityPoint(res.Days[k].ToDateTime(new TimeOnly(23, 59, 59), DateTimeKind.Utc), eq, peak - eq));
         }
 
-        bool crypto = components.All(c => c.Settings.FeedId.StartsWith("binance") || c.Settings.FeedId.StartsWith("bybit") || c.Settings.FeedId == "sim");
+        bool crypto = components.All(c => c.Settings.FeedId == "sim" || new TradingHub.Market.Instrument { Symbol = "", FeedId = c.Settings.FeedId, TickSize = 1m }.Is24x7);
         res.Metrics = PerformanceMetrics.Compute(res.Trades, res.Equity, capital, crypto, 0, 0);
 
         // cada componente solo, en el mismo período, con su peso y la misma curva diaria (días sin operaciones incluidos),

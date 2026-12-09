@@ -31,8 +31,15 @@ public sealed class Candle
     public int FirstTradeIndex = -1;
     public int LastTradeIndex = -1;
 
-    /// <summary>Filas del footprint.</summary>
-    public readonly PriceLevels Levels = new();
+    private static readonly PriceLevels EmptyLevels = new();
+    private PriceLevels? _levels;
+
+    /// <summary>Filas del footprint (se crea bajo demanda para no gastar memoria en velas sintéticas).</summary>
+    public PriceLevels Levels => _levels ?? EmptyLevels;
+
+    public bool HasLevels => _levels is { IsEmpty: false };
+
+    private PriceLevels EnsureLevels() => _levels ??= new PriceLevels();
 
     /// <summary>Fila con más volumen (POC de la vela).</summary>
     public long PocRow;
@@ -88,7 +95,7 @@ public sealed class Candle
         }
         else
         {
-            ref var level = ref Levels.GetOrAdd(row);
+            ref var level = ref EnsureLevels().GetOrAdd(row);
             switch (side)
             {
                 case TradeSide.Buy:

@@ -113,6 +113,19 @@ namespace TradingHub.Indicators
 
         protected virtual bool CreatesOnRead => false;
 
+        /// <summary>Lee el valor ya existente sin disparar <see cref="CreatesOnRead"/> ni asignar objetos por defecto.</summary>
+        public bool TryGetExisting(int index, out T value)
+        {
+            if ((uint)index >= (uint)_count)
+            {
+                value = default;
+                return false;
+            }
+
+            value = _values[index];
+            return value != null;
+        }
+
         public virtual T this[int index]
         {
             get

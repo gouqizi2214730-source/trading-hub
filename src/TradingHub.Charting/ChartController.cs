@@ -172,7 +172,7 @@ public sealed class ChartController
         if (_state.Measure != null)
         {
             _state.Measure = null;
-            _model.Invalidate();
+            _model.InvalidateOverlay();
         }
 
         // eje de precios
@@ -245,7 +245,7 @@ public sealed class ChartController
             if (_state.FocusTradeClose is { } fc && fc.Contains(x, y) && _model.FocusTrade != null)
             {
                 _model.FocusTrade = null;
-                _model.Invalidate();
+                _model.InvalidateOverlay();
                 return;
             }
 
@@ -286,7 +286,7 @@ public sealed class ChartController
             _state.DragOrder = order;
             _state.DragPrice = order.Type == OrderTypes.Stop ? order.TriggerPrice : order.Price;
             _drag = DragMode.MoveOrder;
-            _model.Invalidate();
+            _model.InvalidateOverlay();
             return;
         }
 
@@ -308,7 +308,7 @@ public sealed class ChartController
                 _active.Selected = true;
                 _model.Drawings.Add(_active);
                 _drag = DragMode.Freehand;
-                _model.Invalidate();
+                _model.InvalidateOverlay();
                 return;
             }
 
@@ -340,7 +340,7 @@ public sealed class ChartController
                 _drag = DragMode.CreateDrawing;
             }
 
-            _model.Invalidate();
+            _model.InvalidateOverlay();
             return;
         }
 
@@ -357,7 +357,7 @@ public sealed class ChartController
                 if (clicks == 2) // un triple clic no abre dos paneles
                 {
                     DrawingDoubleClicked?.Invoke(d);
-                    _model.Invalidate();
+                    _model.InvalidateOverlay();
                     return;
                 }
 
@@ -369,13 +369,13 @@ public sealed class ChartController
                     _drag = DragMode.MoveDrawing;
                 }
 
-                _model.Invalidate();
+                _model.InvalidateOverlay();
                 return;
             }
 
             bool hadSelection = _model.Drawings.Any(d => d.Selected);
             foreach (var o in _model.Drawings) o.Selected = false;
-            if (hadSelection) _model.Invalidate();
+            if (hadSelection) _model.InvalidateOverlay();
 
             if (clicks >= 2)
             {
@@ -390,7 +390,7 @@ public sealed class ChartController
                 var m0 = PointAt(x, y, InputModifiers.None);
                 _state.Measure = new ChartDrawing { Kind = DrawingKind.Ruler, Points = { m0, m0 } };
                 _drag = DragMode.Measure;
-                _model.Invalidate();
+                _model.InvalidateOverlay();
                 return;
             }
 
@@ -446,7 +446,7 @@ public sealed class ChartController
         if (elapsed < InkRecognizer.RingStartMs) return false;
         _state.InkHold = (elapsed - InkRecognizer.RingStartMs) / (float)(InkRecognizer.HoldMs - InkRecognizer.RingStartMs);
         _state.InkHoldAt = new SKPoint(_downX, _downY);
-        _model.Invalidate();
+        _model.InvalidateOverlay();
         return true;
     }
 
@@ -454,6 +454,7 @@ public sealed class ChartController
     {
         // deshace lo poquito que se haya corrido el gráfico mientras se mantenía apretado
         var vp = _model.Viewport;
+        bool moved = vp.ScrollBars != _startScroll || vp.AutoScale != _startAuto;
         vp.ScrollBars = _startScroll;
         vp.AutoScale = _startAuto;
         if (!vp.AutoScale)
@@ -469,7 +470,8 @@ public sealed class ChartController
         _ink.Add(new SKPoint(_downX, _downY));
         _state.InkStroke = _ink;
         _state.InkVictims = null;
-        _model.Invalidate();
+        if (moved) _model.Invalidate();
+        else _model.InvalidateOverlay();
     }
 
     private void CancelInk()
@@ -479,7 +481,7 @@ public sealed class ChartController
         _state.InkStroke = null;
         _state.InkVictims = null;
         _state.InkHold = null;
-        _model.Invalidate();
+        _model.InvalidateOverlay();
     }
 
     private void InkMove(float x, float y)
@@ -510,7 +512,7 @@ public sealed class ChartController
             var removed = victims.Select(v => (_model.Drawings.IndexOf(v), v)).ToList();
             foreach (var v in victims) _model.Drawings.Remove(v);
             if (victims.Count > 0) DrawingsChanged?.Invoke();
-            _model.Invalidate();
+            _model.InvalidateOverlay();
             InkFinished?.Invoke(new InkResult { Erase = true, Removed = removed, X = x, Y = y });
             return;
         }
@@ -526,7 +528,7 @@ public sealed class ChartController
         d.Selected = true;
         _model.Drawings.Add(d);
         DrawingsChanged?.Invoke();
-        _model.Invalidate();
+        _model.InvalidateOverlay();
         InkFinished?.Invoke(new InkResult { Drawing = d, Geometry = g, Alternatives = InkDrawings.Alternatives(kind), X = x, Y = y, Unhid = unhid });
     }
 
@@ -589,7 +591,7 @@ public sealed class ChartController
         d.Kind = kind;
         d.Points = InkDrawings.PointsFor(kind, g);
         DrawingsChanged?.Invoke();
-        _model.Invalidate();
+        _model.InvalidateOverlay();
     }
 
     /// <summary>Deshace lo que borró un garabato.</summary>
@@ -602,7 +604,7 @@ public sealed class ChartController
         }
 
         DrawingsChanged?.Invoke();
-        _model.Invalidate();
+        _model.InvalidateOverlay();
     }
 
     /// <summary>Un punto sin imán ni redondeo (a mano alzada).</summary>
@@ -762,7 +764,7 @@ public sealed class ChartController
             if (_active.Points.Count < 2) _model.Drawings.Remove(_active);
             FinishDrawing();
             _active = null;
-            _model.Invalidate();
+            _model.InvalidateOverlay();
             return;
         }
 
@@ -771,7 +773,7 @@ public sealed class ChartController
             _drag = DragMode.None;
             // un Shift + clic sin arrastrar no deja nada
             if (Math.Abs(x - _downX) < 3 && Math.Abs(y - _downY) < 3) _state.Measure = null;
-            _model.Invalidate();
+            _model.InvalidateOverlay();
             return;
         }
 
@@ -791,7 +793,7 @@ public sealed class ChartController
                 _active.Points.Add(_active.Points[^1]);
                 _drag = DragMode.None;
                 _pendingSecondClick = true;
-                _model.Invalidate();
+                _model.InvalidateOverlay();
                 return;
             }
 
@@ -819,16 +821,22 @@ public sealed class ChartController
             if (to > 0 && Math.Abs(y - _downY) >= 4) BracketDropped?.Invoke(bd, to);
         }
 
+        bool changedViewport = _drag is DragMode.Pan or DragMode.PriceScale or DragMode.TimeScale or DragMode.PanelResize;
         if (_drag == DragMode.ZoomBox && _state.ZoomBox is { } zb && L is { } lz)
         {
             _state.ZoomBox = null;
-            if (zb.Width >= 8 && zb.Height >= 8) ZoomTo(lz, zb);
+            if (zb.Width >= 8 && zb.Height >= 8)
+            {
+                ZoomTo(lz, zb);
+                changedViewport = true;
+            }
         }
 
         if (_drag == DragMode.None) ForwardToIndicators(x, y, button, 1, mods, MouseKind.Up);
         _drag = DragMode.None;
         _active = _pendingSecondClick ? _active : null;
-        _model.Invalidate();
+        if (changedViewport) _model.Invalidate();
+        else _model.InvalidateOverlay();
     }
 
     private bool _pendingSecondClick;
@@ -861,7 +869,7 @@ public sealed class ChartController
         _state.BracketDrag = h.Drag;
         _state.DragPrice = _model.Instrument.RoundPrice((decimal)l.Main.ValueAt(y));
         _drag = DragMode.Bracket;
-        _model.Invalidate();
+        _model.InvalidateOverlay();
     }
 
     /// <summary>Segundo clic de una herramienta de dos puntos (modo clic-clic); en la trayectoria, un punto más (doble clic termina).</summary>
@@ -883,7 +891,7 @@ public sealed class ChartController
             if (clicks < 2 && !onPrevious)
             {
                 _active.Points.Add(p);
-                _model.Invalidate();
+                _model.InvalidateOverlay();
                 return true;
             }
 
@@ -894,7 +902,7 @@ public sealed class ChartController
         _pendingSecondClick = false;
         FinishDrawing();
         _active = null;
-        _model.Invalidate();
+        _model.InvalidateOverlay();
         return true;
     }
 
@@ -915,7 +923,7 @@ public sealed class ChartController
         if (pts.Count < 2 || pts.All(q => q.Time == pts[0].Time && Math.Abs(q.Price - pts[0].Price) < 1e-12)) _model.Drawings.Remove(_active);
         FinishDrawing();
         _active = null;
-        _model.Invalidate();
+        _model.InvalidateOverlay();
     }
 
     public void HoverPending(float x, float y, InputModifiers mods)
@@ -1026,7 +1034,7 @@ public sealed class ChartController
                 if (sel.Count == 0) return false;
                 foreach (var d in sel) _model.Drawings.Remove(d);
                 DrawingsChanged?.Invoke();
-                _model.Invalidate();
+                _model.InvalidateOverlay();
                 return true;
             }
             case "Return" or "Enter" when _pendingSecondClick && _active?.Kind == DrawingKind.Path:

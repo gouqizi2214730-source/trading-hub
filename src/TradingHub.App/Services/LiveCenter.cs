@@ -100,7 +100,7 @@ internal sealed partial class LiveCenter
 {
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     private readonly AppServices _svc;
-    private readonly HashSet<LiveStrategyRunner> _watched = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<LiveStrategyRunner, (Action<LiveStrategyRunner, string> Limit, Action<LiveStrategyRunner, string> Executed, Action<LiveStrategyRunner, string> Alerted)> _watched = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<string, (long Length, LiveLedger Ledger)> _ledgers = new();
     private readonly Dictionary<string, (decimal Mae, decimal Mfe, bool Exact)> _excursions = new();
     private DateTime _lastTick;
@@ -152,19 +152,46 @@ internal sealed partial class LiveCenter
     /// <summary>Se suscribe a los avisos de una estrategia (una vez): límites tocados y órdenes ejecutadas.</summary>
     public void Watch(LiveStrategyRunner r)
     {
-        if (!_watched.Add(r)) return;
-        r.LimitHit += (_, msg) => Dispatcher.UIThread.Post(() =>
+        if (_watched.ContainsKey(r)) return;
+        Action<LiveStrategyRunner, string> onLimit = (_, msg) => Dispatcher.UIThread.Post(() =>
         {
             Notify("⚠ " + msg);
             _svc.Alerts.Raise(AlertKind.Strategy, r.Instrument.Symbol, r.StrategyName, msg);
             _svc.SaveLiveState();
         });
-        r.Executed += (_, msg) => Dispatcher.UIThread.Post(() =>
+        Action<LiveStrategyRunner, string> onExec = (_, msg) => Dispatcher.UIThread.Post(() =>
         {
             Notify(msg);
             _svc.Alerts.Raise(AlertKind.Order, r.Instrument.Symbol, r.StrategyName, msg);
         });
-        r.Alerted += (_, msg) => Dispatcher.UIThread.Post(() => _svc.Alerts.Raise(AlertKind.Strategy, r.Instrument.Symbol, r.StrategyName, msg));
+        Action<LiveStrategyRunner, string> onAlert = (_, msg) => Dispatcher.UIThread.Post(() => _svc.Alerts.Raise(AlertKind.Strategy, r.Instrument.Symbol, r.StrategyName, msg));
+        r.LimitHit += onLimit;
+        r.Executed += onExec;
+        r.Alerted += onAlert;
+        _watched[r] = (onLimit, onExec, onAlert);
+    }
+
+    /// <summary>Desuscribe los avisos de una estrategia detenida para no retener su tipo/ALC.</summary>
+    public void Unwatch(LiveStrategyRunner r)
+    {
+        if (!_watched.Remove(r, out var h)) return;
+        r.LimitHit -= h.Limit;
+        r.Executed -= h.Executed;
+        r.Alerted -= h.Alerted;
+    }
+
+    private void PruneWatched()
+    {
+        if (_watched.Count == 0) return;
+        List<LiveStrategyRunner>? stale = null;
+        foreach (var r in _watched.Keys)
+        {
+            if (!r.IsRunning && !r.IsClosing && !_svc.Runners.Contains(r))
+                (stale ??= new List<LiveStrategyRunner>()).Add(r);
+        }
+
+        if (stale == null) return;
+        foreach (var r in stale) Unwatch(r);
     }
 
     /// <summary>La que está corriendo con esa clave (de cualquier origen).</summary>
@@ -790,7 +817,9 @@ internal sealed partial class LiveCenter
         }
 
         if (e.ChartStrategy is { } cs && e.Chart is { } chart && Trading?.Invoke() is { } tv) tv.RemoveStrategy(chart, cs);
+        if (e.Runner is { } runner && !runner.IsClosing) Unwatch(runner);
         _svc.Runners.RemoveAll(x => x.Key == e.Key && !x.IsClosing);
+        PruneWatched();
         LiveStore.RemoveRunner(e.Key, history);
         _ledgers.Remove(e.Key);
         // también de los portafolios
@@ -925,6 +954,7 @@ internal sealed partial class LiveCenter
 
         if ((now - _lastTick).TotalSeconds < 20) return;
         _lastTick = now;
+        PruneWatched();
         try
         {
             CheckContracts();

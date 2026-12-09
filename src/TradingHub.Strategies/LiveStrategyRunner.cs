@@ -31,6 +31,18 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
 {
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     private static readonly HashSet<long> CanceledOrders = new();
+    private static readonly Queue<long> CanceledOrderQueue = new();
+    private const int MaxCanceledHistory = 4096;
+
+    private static void RememberCanceledOrder(long orderId)
+    {
+        if (CanceledOrders.Add(orderId))
+        {
+            CanceledOrderQueue.Enqueue(orderId);
+            while (CanceledOrderQueue.Count > MaxCanceledHistory)
+                CanceledOrders.Remove(CanceledOrderQueue.Dequeue());
+        }
+    }
     private readonly Strategy _strategy;
     private readonly InstrumentData _data;
     private readonly ITradingAccount _account;
@@ -603,7 +615,7 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
                     if (o.Comment.EndsWith("Stop loss", StringComparison.OrdinalIgnoreCase) ||
                         o.Comment.EndsWith("Take profit", StringComparison.OrdinalIgnoreCase))
                     {
-                        lock (CanceledOrders) CanceledOrders.Add(o.Id);
+                        lock (CanceledOrders) RememberCanceledOrder(o.Id);
                         _account.Cancel(o);
                         actions++;
                     }
@@ -624,7 +636,7 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
             {
                 if (_sl is { IsActive: true })
                 {
-                    lock (CanceledOrders) CanceledOrders.Add(o.Id);
+                    lock (CanceledOrders) RememberCanceledOrder(o.Id);
                     _account.Cancel(o);
                     actions++;
                     continue;
@@ -651,7 +663,7 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
             {
                 if (_tp is { IsActive: true })
                 {
-                    lock (CanceledOrders) CanceledOrders.Add(o.Id);
+                    lock (CanceledOrders) RememberCanceledOrder(o.Id);
                     _account.Cancel(o);
                     actions++;
                     continue;
@@ -694,7 +706,24 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
             filled = Math.Min(filled, so.LiveQuantity);
             if (filled > so.Booked)
             {
-                Book(so, filled - so.Booked);
+                decimal deltaQty = filled - so.Booked;
+                decimal deltaComm = Math.Max(0m, o.Commission - so.BookedCommission);
+                so.BookedCommission += deltaComm;
+                decimal incPrice;
+                if (o.AverageFillPrice > 0)
+                {
+                    decimal newNotional = o.AverageFillPrice * filled;
+                    incPrice = (newNotional - so.BookedNotional) / deltaQty;
+                    if (incPrice <= 0) incPrice = o.AverageFillPrice;
+                    so.BookedNotional = newNotional;
+                }
+                else
+                {
+                    incPrice = ResolveFillPrice(so, o);
+                    so.BookedNotional += incPrice * deltaQty;
+                }
+
+                Book(so, deltaQty, incPrice, deltaComm);
                 so.Booked = filled;
                 changed = true;
             }
@@ -702,11 +731,32 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
             if (done)
             {
                 so.State = StrategyOrderState.Filled;
-                so.FillPrice = LastPrice;
+                so.FillPrice = ResolveFillPrice(so, o);
                 so.FillTime = Time;
                 _orders.Remove(so);
                 Fills++;
                 changed = true;
+
+                // OCO inmediato: si se llenó el stop o el objetivo, cancelar la pata opuesta en el acto
+                if (ReferenceEquals(so, _sl))
+                {
+                    _sl = null;
+                    if (_tp is { IsActive: true } op)
+                    {
+                        _tp = null;
+                        Cancel(op);
+                    }
+                }
+                else if (ReferenceEquals(so, _tp))
+                {
+                    _tp = null;
+                    if (_sl is { IsActive: true } op)
+                    {
+                        _sl = null;
+                        Cancel(op);
+                    }
+                }
+
                 Log($"Ejecutada: {Describe(so)}");
                 Executed?.Invoke(this, ExecutedText(so, filled));
                 if (!so.IsProtective && IsRunning) _strategy.InternalFilled(so);
@@ -742,11 +792,20 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
         }
     }
 
+    private decimal ResolveFillPrice(StrategyOrder so, Order o)
+    {
+        if (o.AverageFillPrice > 0) return o.AverageFillPrice;
+        if (o.Type == OrderTypes.Limit && o.Price > 0) return o.Price;
+        if (LastPrice > 0) return LastPrice;
+        return _data.LastPrice;
+    }
+
     /// <summary>Contabiliza lo ejecutado de una orden y actualiza la posición en unidades de la estrategia.</summary>
-    private void Book(StrategyOrder so, decimal quantity)
+    private void Book(StrategyOrder so, decimal quantity, decimal fillPrice, decimal commission = 0m)
     {
         decimal before = Ledger.Position;
-        var fill = new LiveFill(DateTime.UtcNow, so.Side == OrderSide.Buy, quantity, LastPrice > 0 ? LastPrice : _data.LastPrice, ExecInstrument.Symbol, ExecInstrument.PointValue);
+        decimal price = fillPrice > 0 ? fillPrice : (LastPrice > 0 ? LastPrice : _data.LastPrice);
+        var fill = new LiveFill(DateTime.UtcNow, so.Side == OrderSide.Buy, quantity, price, ExecInstrument.Symbol, ExecInstrument.PointValue, commission);
         Ledger.Apply(fill);
         if (Persist) LiveStore.AppendFill(Key, fill);
         decimal after = Ledger.Position;
@@ -859,12 +918,21 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
         _placing++; // una simulada llena (y avisa) antes de devolver la orden: se contabiliza después
         try
         {
-            live = so.Type switch
+            if (so.IsProtective && so.Type != StrategyOrderType.Market)
             {
-                StrategyOrderType.Market => _account.Market(dir, liveQuantity, comment),
-                StrategyOrderType.Limit => _account.Limit(dir, liveQuantity, ExecInstrument.RoundPrice(so.Price), comment),
-                _ => _account.Stop(dir, liveQuantity, ExecInstrument.RoundPrice(so.Price), comment),
-            };
+                live = _account.Exit(
+                    so.Type == StrategyOrderType.Stop ? OrderTypes.Stop : OrderTypes.Limit,
+                    dir, liveQuantity, ExecInstrument.RoundPrice(so.Price), comment);
+            }
+            else
+            {
+                live = so.Type switch
+                {
+                    StrategyOrderType.Market => _account.Market(dir, liveQuantity, comment),
+                    StrategyOrderType.Limit => _account.Limit(dir, liveQuantity, ExecInstrument.RoundPrice(so.Price), comment),
+                    _ => _account.Stop(dir, liveQuantity, ExecInstrument.RoundPrice(so.Price), comment),
+                };
+            }
         }
         finally
         {
@@ -1077,7 +1145,7 @@ public sealed class LiveStrategyRunner : IStrategyHost, IDisposable
         if (order.Live is Order o)
         {
             // las que cancela una estrategia (por ejemplo al reiniciarla) no cuentan como «ya protegida» aunque el broker tarde
-            lock (CanceledOrders) CanceledOrders.Add(o.Id);
+            RememberCanceledOrder(o.Id);
             _account.Cancel(o);
         }
 

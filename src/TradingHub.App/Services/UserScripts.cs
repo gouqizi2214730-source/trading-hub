@@ -15,6 +15,10 @@ public sealed class UserScripts : IDisposable
     private readonly ScriptCompiler _compiler = new();
     private readonly FileSystemWatcher? _watcher;
     private readonly DispatcherTimer _debounce;
+    private readonly SemaphoreSlim _compileGate = new(1, 1);
+    private ScriptCompileResult? _loaded;
+    private int _pendingAsync;
+    private volatile bool _disposed;
 
     public UserScripts(IndicatorCatalog catalog)
     {
@@ -26,7 +30,7 @@ public sealed class UserScripts : IDisposable
         _debounce.Tick += (_, _) =>
         {
             _debounce.Stop();
-            CompileAll();
+            _ = CompileAllAsync();
         };
 
         try
@@ -58,30 +62,29 @@ public sealed class UserScripts : IDisposable
         _debounce.Start();
     }
 
-    public ScriptCompileResult? CompileAll()
+    private List<string> ListSourceFiles() =>
+        !Directory.Exists(Folder)
+            ? new List<string>()
+            : Directory.EnumerateFiles(Folder, "*.*", SearchOption.AllDirectories)
+                .Where(f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".kvs", StringComparison.OrdinalIgnoreCase))
+                .Where(f => !ScriptCompiler.IsBuildArtifactPath(f))
+                .OrderBy(f => f)
+                .ToList();
+
+    private void ApplyResult(ScriptCompileResult? res, int fileCount)
     {
-        var files = Directory.EnumerateFiles(Folder, "*.*", SearchOption.AllDirectories)
-            .Where(f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".kvs", StringComparison.OrdinalIgnoreCase))
-            .Where(f => !f.Contains("/bin/") && !f.Contains("/obj/"))
-            .OrderBy(f => f)
-            .ToList();
-        if (files.Count == 0)
+        if (_disposed)
         {
-            _catalog.RemoveSource(Source);
-            return null;
+            res?.Unload();
+            return;
         }
 
-        ScriptCompileResult res;
-        try
+        if (res == null)
         {
-            res = _compiler.Compile(files, "TradingHubUserIndicators");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // un archivo a medio guardar o que se movió: se reintenta con el próximo cambio de la carpeta
-            this.LogWarn("No se pudieron leer los indicadores propios: " + ex.Message);
-            Restart();
-            return LastResult;
+            _catalog.RemoveSource(Source);
+            var prevEmpty = Interlocked.Exchange(ref _loaded, null);
+            prevEmpty?.Unload();
+            return;
         }
 
         LastResult = res;
@@ -89,7 +92,9 @@ public sealed class UserScripts : IDisposable
         {
             _catalog.RemoveSource(Source);
             _catalog.Scan(res.Assembly, Source);
-            this.LogInfo($"Indicadores propios compilados ({files.Count} archivos, {res.Elapsed.TotalMilliseconds:0} ms)");
+            var prev = Interlocked.Exchange(ref _loaded, res);
+            if (prev != null && !ReferenceEquals(prev, res)) prev.Unload();
+            this.LogInfo($"Indicadores propios compilados ({fileCount} archivos, {res.Elapsed.TotalMilliseconds:0} ms)");
         }
         else
         {
@@ -97,7 +102,133 @@ public sealed class UserScripts : IDisposable
         }
 
         Compiled?.Invoke(res);
-        return res;
+    }
+
+    /// <summary>Compila los scripts del usuario en segundo plano sin congelar el hilo de UI y aplica el resultado en la UI.</summary>
+    public async Task<ScriptCompileResult?> CompileAllAsync()
+    {
+        if (_disposed) return LastResult;
+        bool entered = false;
+        try
+        {
+            if (!await _compileGate.WaitAsync(0).ConfigureAwait(false))
+            {
+                Interlocked.Exchange(ref _pendingAsync, 1);
+                return LastResult;
+            }
+
+            entered = true;
+            ScriptCompileResult? last = LastResult;
+            do
+            {
+                Interlocked.Exchange(ref _pendingAsync, 0);
+                if (_disposed) break;
+                var files = ListSourceFiles();
+                if (files.Count == 0)
+                {
+                    if (!_disposed)
+                    {
+                        try { await Dispatcher.UIThread.InvokeAsync(() => ApplyResult(null, 0)); }
+                        catch (Exception ex) when (ex is TaskCanceledException or OperationCanceledException or ObjectDisposedException) { break; }
+                    }
+
+                    last = null;
+                    continue;
+                }
+
+                ScriptCompileResult? res = null;
+                bool retry = false;
+                try
+                {
+                    res = await Task.Run(() => _compiler.Compile(files, "TradingHubUserIndicators")).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    this.LogWarn("No se pudieron leer los indicadores propios: " + ex.Message);
+                    retry = true;
+                }
+
+                if (_disposed)
+                {
+                    res?.Unload();
+                    break;
+                }
+
+                if (retry)
+                {
+                    try { Dispatcher.UIThread.Post(Restart); }
+                    catch { /* shutdown */ }
+                    continue;
+                }
+
+                if (res != null)
+                {
+                    last = res;
+                    int count = files.Count;
+                    try
+                    {
+                        await Dispatcher.UIThread.InvokeAsync(() => ApplyResult(res, count));
+                    }
+                    catch (Exception ex) when (ex is TaskCanceledException or OperationCanceledException or ObjectDisposedException)
+                    {
+                        res.Unload();
+                        break;
+                    }
+                }
+            }
+            while (Interlocked.Exchange(ref _pendingAsync, 0) != 0 && !_disposed);
+
+            return last;
+        }
+        catch (Exception ex) when (!_disposed)
+        {
+            this.LogWarn("Error compilando indicadores propios: " + ex.Message);
+            return LastResult;
+        }
+        catch
+        {
+            return LastResult;
+        }
+        finally
+        {
+            if (entered) _compileGate.Release();
+        }
+    }
+
+    public ScriptCompileResult? CompileAll()
+    {
+        if (_disposed) return LastResult;
+        _compileGate.Wait();
+        try
+        {
+            if (_disposed) return LastResult;
+            var files = ListSourceFiles();
+            if (files.Count == 0)
+            {
+                ApplyResult(null, 0);
+                return null;
+            }
+
+            ScriptCompileResult res;
+            try
+            {
+                res = _compiler.Compile(files, "TradingHubUserIndicators");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // un archivo a medio guardar o que se movió: se reintenta con el próximo cambio de la carpeta
+                this.LogWarn("No se pudieron leer los indicadores propios: " + ex.Message);
+                Restart();
+                return LastResult;
+            }
+
+            ApplyResult(res, files.Count);
+            return res;
+        }
+        finally
+        {
+            _compileGate.Release();
+        }
     }
 
     /// <summary>
@@ -159,5 +290,13 @@ public sealed class UserScripts : IDisposable
         }
         """;
 
-    public void Dispose() => _watcher?.Dispose();
+    public void Dispose()
+    {
+        _disposed = true;
+        _debounce.Stop();
+        _watcher?.Dispose();
+        var loaded = Interlocked.Exchange(ref _loaded, null);
+        loaded?.Unload();
+        // No liberar _compileGate aquí: CompileAllAsync puede seguir en curso en otro hilo y SemaphoreSlim no usa handles SO si no se accede a AvailableWaitHandle
+    }
 }

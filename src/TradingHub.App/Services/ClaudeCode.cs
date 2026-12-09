@@ -19,6 +19,17 @@ public sealed class ClaudeCodeBridge
     private static string? _helpText;
     private static string? _helpCli;
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ClaudeCodeBridge, byte> ActiveBridges = new();
+
+    /// <summary>Detiene todas las ejecuciones activas de Claude Code (por ejemplo al cerrar la app).</summary>
+    public static void CancelAllActive()
+    {
+        foreach (var bridge in ActiveBridges.Keys) bridge.Cancel();
+    }
+
+    /// <summary>Busca la CLI de Claude Code en segundo plano sin bloquear el hilo de UI.</summary>
+    public static Task<string?> FindCliAsync() => Task.Run(FindCli);
+
     /// <summary>¿La CLI instalada conoce esta opción? (se lee una vez su --help)</summary>
     public static async Task<Func<string, bool>> SupportsAsync(string cli)
     {
@@ -31,6 +42,7 @@ public sealed class ClaudeCodeBridge
                 psi.ArgumentList.Add("--help");
                 using var p = Process.Start(psi)!;
                 p.StandardInput.Close();
+                _ = p.StandardError.ReadToEndAsync().ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                 var read = p.StandardOutput.ReadToEndAsync();
                 if (await Task.WhenAny(read, Task.Delay(15000)) == read) text = (await read).Replace("\r\n", "\n");
                 else p.Kill(true);
@@ -49,12 +61,13 @@ public sealed class ClaudeCodeBridge
     }
 
     private Process? _proc;
+    private int _sending;
     private bool _streamedText;
 
     /// <summary>Id de la conversación (para seguirla con --resume).</summary>
     public string? SessionId { get; private set; }
 
-    public bool IsRunning => _proc is { HasExited: false };
+    public bool IsRunning => Volatile.Read(ref _sending) != 0 || _proc is { HasExited: false };
 
     /// <summary>Texto de Claude a medida que lo escribe.</summary>
     public event Action<string>? Text;
@@ -202,6 +215,7 @@ public sealed class ClaudeCodeBridge
             var psi = new ProcessStartInfo("where.exe") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
             psi.ArgumentList.Add("claude");
             using var p = Process.Start(psi)!;
+            _ = p.StandardError.ReadToEndAsync().ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             var read = p.StandardOutput.ReadToEndAsync();
             if (read.Wait(TimeSpan.FromSeconds(5))) return ParseWhere(read.Result);
             if (!p.HasExited) p.Kill();
@@ -351,6 +365,7 @@ public sealed class ClaudeCodeBridge
             psi.ArgumentList.Add("--version");
             using var p = Process.Start(psi)!;
             p.StandardInput.Close();
+            _ = p.StandardError.ReadToEndAsync().ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             var read = p.StandardOutput.ReadToEndAsync();
             Version? version = null;
             if (read.Wait(TimeSpan.FromSeconds(8)) && Version.TryParse(read.Result.Trim().Split(' ')[0], out var parsed)) version = parsed;
@@ -367,15 +382,17 @@ public sealed class ClaudeCodeBridge
     /// <summary>Versión instalada ("2.1.251 (Claude Code)") o null.</summary>
     public static async Task<string?> VersionAsync()
     {
-        var cli = FindCli();
+        var cli = await FindCliAsync().ConfigureAwait(false);
         if (cli == null) return null;
         try
         {
             var psi = Prepare(cli, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             psi.ArgumentList.Add("--version");
             using var p = Process.Start(psi)!;
-            string output = await p.StandardOutput.ReadToEndAsync();
-            await p.WaitForExitAsync();
+            p.StandardInput.Close();
+            _ = p.StandardError.ReadToEndAsync().ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            string output = await p.StandardOutput.ReadToEndAsync().ConfigureAwait(false);
+            await p.WaitForExitAsync().ConfigureAwait(false);
             return output.Trim();
         }
         catch
@@ -467,8 +484,20 @@ public sealed class ClaudeCodeBridge
     /// <summary>Manda un pedido. Los eventos llegan en el hilo de UI. Con <paramref name="lab"/> Claude puede correr pruebas.</summary>
     public async Task SendAsync(string prompt, string workDir, string systemPrompt, bool lab = false, IReadOnlyList<string>? extraDirs = null)
     {
-        if (IsRunning) return;
-        var cli = FindCli();
+        if (Interlocked.CompareExchange(ref _sending, 1, 0) != 0) return;
+        try
+        {
+            await SendCoreAsync(prompt, workDir, systemPrompt, lab, extraDirs).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref _sending, 0);
+        }
+    }
+
+    private async Task SendCoreAsync(string prompt, string workDir, string systemPrompt, bool lab, IReadOnlyList<string>? extraDirs)
+    {
+        var cli = await FindCliAsync().ConfigureAwait(false);
         if (cli == null)
         {
             Post(() => Finished?.Invoke(new ClaudeResult(true, $"No encontré Claude Code en esta {Os.Device}. Instalalo desde claude.com/claude-code y volvé a intentar.", 0, 0, false)));
@@ -536,6 +565,7 @@ public sealed class ClaudeCodeBridge
         double cost = 0;
         try
         {
+            ActiveBridges[this] = 0;
             _proc = Process.Start(psi)!;
             _ = FeedStdinAsync(_proc, stdinPrompt);
             _proc.ErrorDataReceived += (_, e) =>
@@ -592,6 +622,7 @@ public sealed class ClaudeCodeBridge
         }
         finally
         {
+            ActiveBridges.TryRemove(this, out _);
             _proc?.Dispose();
             _proc = null;
         }

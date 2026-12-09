@@ -10,24 +10,53 @@ namespace TradingHub.Rendering.Context
     /// Superficie de dibujo que reciben los indicadores en OnRender. API al estilo GDI+
     /// (Rectangle, Point, Color, RenderFont, RenderPen) implementada sobre SkiaSharp.
     /// </summary>
-    public class RenderContext
+    public class RenderContext : IDisposable
     {
         private static readonly ConcurrentDictionary<(string, bool, bool), SKTypeface> Typefaces = new();
         private static readonly ConcurrentDictionary<(string, float, bool, bool), SKFont> Fonts = new();
+        private static readonly ConcurrentDictionary<(DashStyle Style, int WidthQuarter), SKPathEffect> StandardDashes = new();
+        private static readonly ConcurrentDictionary<string, SKPathEffect?> CustomDashes = new();
 
-        private readonly SKCanvas _canvas;
+        private SKCanvas _canvas;
         private readonly SKPaint _fill = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
         private readonly SKPaint _stroke = new() { IsAntialias = true, Style = SKPaintStyle.Stroke };
         private readonly SKPaint _text = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
-        private readonly Rectangle _fullBounds;
+        private readonly SKPath _scratchPath = new();
+        private Rectangle _fullBounds;
         private int _clipSave = -1;
         private Rectangle _clip;
+        private bool _disposed;
 
         public RenderContext(SKCanvas canvas, Rectangle fullBounds)
         {
             _canvas = canvas;
             _fullBounds = fullBounds;
             _clip = fullBounds;
+        }
+
+        /// <summary>Reutiliza este contexto para otro cuadro/indicador sin asignar nuevos SKPaint nativos.</summary>
+        internal void Reset(SKCanvas canvas, Rectangle fullBounds)
+        {
+            _canvas = canvas;
+            _fullBounds = fullBounds;
+            _clip = fullBounds;
+            _clipSave = -1;
+            LineRecorder = null;
+            TextRecorder = null;
+            _stroke.PathEffect = null;
+            _stroke.IsAntialias = true;
+            _fill.IsAntialias = true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _stroke.PathEffect = null;
+            _fill.Dispose();
+            _stroke.Dispose();
+            _text.Dispose();
+            _scratchPath.Dispose();
         }
 
         /// <summary>Canvas de Skia subyacente (para dibujo avanzado).</summary>
@@ -77,23 +106,63 @@ namespace TradingHub.Rendering.Context
         }
 
 
-        private static readonly ConcurrentDictionary<SKFont, SKPaint> MeasurePaints = new();
+        private sealed class FontMetricsCache
+        {
+            public readonly SKPaint Paint;
+            public readonly float[] AsciiAdvance = new float[128];
+            public readonly float MinusAdvance;
 
-        /// <summary>Ancho en píxeles de un texto con una fuente.</summary>
+            public FontMetricsCache(SKFont f)
+            {
+                Paint = new SKPaint
+                {
+                    Typeface = f.Typeface,
+                    TextSize = f.Size,
+                    SubpixelText = true,
+                    IsAntialias = true,
+                    FakeBoldText = f.Embolden,
+                };
+                for (int c = 32; c < 127; c++)
+                    AsciiAdvance[c] = Paint.MeasureText(((char)c).ToString());
+                MinusAdvance = Paint.MeasureText("−");
+            }
+        }
+
+        private static readonly ConcurrentDictionary<SKFont, FontMetricsCache> MeasureCache = new();
+
+        /// <summary>Ancho en píxeles de un texto con una fuente (ruta rápida sin bloqueos para números y símbolos ASCII).</summary>
         public static float MeasureWidth(SKFont font, string text)
         {
             if (string.IsNullOrEmpty(text)) return 0;
-            // como se dibuja: traducido y, si a la letra le faltan caracteres (chino), con la del sistema
-            text = UiText.Tr(text);
-            font = UiText.FontFor(text, font) ?? font;
-            var paint = MeasurePaints.GetOrAdd(font, f => new SKPaint
+            bool numeric = UiText.IsNumericOrSymbol(text);
+            if (!numeric)
             {
-                Typeface = f.Typeface,
-                TextSize = f.Size,
-                SubpixelText = true,
-                IsAntialias = true,
-            });
-            lock (paint) return paint.MeasureText(text);
+                // como se dibuja: traducido y, si a la letra le faltan caracteres (chino), con la del sistema
+                text = UiText.Tr(text);
+                font = UiText.FontFor(text, font) ?? font;
+            }
+
+            if (MeasureCache.Count > 512) MeasureCache.Clear();
+            var entry = MeasureCache.GetOrAdd(font, static f => new FontMetricsCache(f));
+            if (numeric)
+            {
+                float sum = 0;
+                var adv = entry.AsciiAdvance;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    char c = text[i];
+                    if (c < 128) sum += adv[c];
+                    else if (c == '−') sum += entry.MinusAdvance;
+                    else
+                    {
+                        lock (entry.Paint) return entry.Paint.MeasureText(text);
+                    }
+                }
+
+                return sum;
+            }
+
+            lock (entry.Paint) return entry.Paint.MeasureText(text);
         }
 
         // ------------------------------------------------------------------ medición
@@ -218,19 +287,54 @@ namespace TradingHub.Rendering.Context
             return _stroke;
         }
 
-        private static SKPathEffect? DashEffect(DashStyle style, float w, float[]? pattern)
+        /// <summary>Efecto de trazo discontinuo en caché compartida (cero fugas nativas por cuadro).</summary>
+        public static SKPathEffect? GetDashEffect(DashStyle style, float w, float[]? pattern = null)
         {
-            float u = Math.Max(1f, w);
-            return style switch
+            if (style == DashStyle.Solid) return null;
+            float u = Math.Max(1f, MathF.Round(w * 4f) / 4f);
+            if (style == DashStyle.Custom)
             {
-                DashStyle.Dash => SKPathEffect.CreateDash(new[] { 6 * u, 3 * u }, 0),
-                DashStyle.Dot => SKPathEffect.CreateDash(new[] { 1.5f * u, 2 * u }, 0),
-                DashStyle.DashDot => SKPathEffect.CreateDash(new[] { 6 * u, 2 * u, 1.5f * u, 2 * u }, 0),
-                DashStyle.DashDotDot => SKPathEffect.CreateDash(new[] { 6 * u, 2 * u, 1.5f * u, 2 * u, 1.5f * u, 2 * u }, 0),
-                DashStyle.Custom when pattern is { Length: >= 2 } => SKPathEffect.CreateDash(pattern.Select(p => p * u).ToArray(), 0),
-                _ => null,
-            };
+                if (pattern is not { Length: >= 2 } || (pattern.Length & 1) != 0) return null;
+                return GetCachedDash(pattern, u);
+            }
+
+            int q = (int)MathF.Round(u * 4f);
+            if (StandardDashes.Count > 256) StandardDashes.Clear();
+            return StandardDashes.GetOrAdd((style, q), static k =>
+            {
+                float s = k.WidthQuarter / 4f;
+                return k.Style switch
+                {
+                    DashStyle.Dash => SKPathEffect.CreateDash(new[] { 6f * s, 3f * s }, 0),
+                    DashStyle.Dot => SKPathEffect.CreateDash(new[] { 1.5f * s, 2f * s }, 0),
+                    DashStyle.DashDot => SKPathEffect.CreateDash(new[] { 6f * s, 2f * s, 1.5f * s, 2f * s }, 0),
+                    DashStyle.DashDotDot => SKPathEffect.CreateDash(new[] { 6f * s, 2f * s, 1.5f * s, 2f * s, 1.5f * s, 2f * s }, 0),
+                    _ => SKPathEffect.CreateDash(new[] { 6f * s, 3f * s }, 0),
+                };
+            });
         }
+
+        /// <summary>Efecto de trazo discontinuo arbitrario en caché por patrón (nunca debe ser liberado por el llamador).</summary>
+        public static SKPathEffect? GetCachedDash(float[] intervals, float scale = 1f)
+        {
+            if (intervals is not { Length: >= 2 } || (intervals.Length & 1) != 0) return null;
+            if (CustomDashes.Count > 256) CustomDashes.Clear();
+            var sb = new System.Text.StringBuilder(intervals.Length * 6);
+            for (int i = 0; i < intervals.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append((int)MathF.Round(Math.Max(0.1f, intervals[i] * scale) * 10f));
+            }
+
+            return CustomDashes.GetOrAdd(sb.ToString(), _ =>
+            {
+                var scaled = new float[intervals.Length];
+                for (int i = 0; i < intervals.Length; i++) scaled[i] = Math.Max(0.1f, intervals[i] * scale);
+                return SKPathEffect.CreateDash(scaled, 0);
+            });
+        }
+
+        private static SKPathEffect? DashEffect(DashStyle style, float w, float[]? pattern) => GetDashEffect(style, w, pattern);
 
         private static float Crisp(float v, float width) => ((int)Math.Round(width) % 2 == 1) ? MathF.Floor(v) + 0.5f : MathF.Round(v);
 
@@ -262,20 +366,20 @@ namespace TradingHub.Rendering.Context
         {
             if (pen == null || points == null || points.Length < 2) return;
             LineRecorder?.Invoke(Array.ConvertAll(points, p => (PointF)p), pen.Color);
-            using var path = new SKPath();
-            path.MoveTo(points[0].X, points[0].Y);
-            for (int i = 1; i < points.Length; i++) path.LineTo(points[i].X, points[i].Y);
-            _canvas.DrawPath(path, Stroke(pen));
+            _scratchPath.Rewind();
+            _scratchPath.MoveTo(points[0].X, points[0].Y);
+            for (int i = 1; i < points.Length; i++) _scratchPath.LineTo(points[i].X, points[i].Y);
+            _canvas.DrawPath(_scratchPath, Stroke(pen));
         }
 
         public void DrawLines(RenderPen pen, PointF[] points)
         {
             if (pen == null || points == null || points.Length < 2) return;
             LineRecorder?.Invoke((PointF[])points.Clone(), pen.Color);
-            using var path = new SKPath();
-            path.MoveTo(points[0].X, points[0].Y);
-            for (int i = 1; i < points.Length; i++) path.LineTo(points[i].X, points[i].Y);
-            _canvas.DrawPath(path, Stroke(pen));
+            _scratchPath.Rewind();
+            _scratchPath.MoveTo(points[0].X, points[0].Y);
+            for (int i = 1; i < points.Length; i++) _scratchPath.LineTo(points[i].X, points[i].Y);
+            _canvas.DrawPath(_scratchPath, Stroke(pen));
         }
 
         // ------------------------------------------------------------------ rectángulos
@@ -375,19 +479,19 @@ namespace TradingHub.Rendering.Context
         public void FillEllipse(Color color, RectangleF rect) => FillEllipse(color, Rectangle.Round(rect));
         public void DrawEllipse(RenderPen pen, RectangleF rect) => DrawEllipse(pen, Rectangle.Round(rect));
 
-        private static SKPath Poly(IReadOnlyList<Point> points)
+        private SKPath Poly(IReadOnlyList<Point> points)
         {
-            var path = new SKPath();
-            path.MoveTo(points[0].X, points[0].Y);
-            for (int i = 1; i < points.Count; i++) path.LineTo(points[i].X, points[i].Y);
-            path.Close();
-            return path;
+            _scratchPath.Rewind();
+            _scratchPath.MoveTo(points[0].X, points[0].Y);
+            for (int i = 1; i < points.Count; i++) _scratchPath.LineTo(points[i].X, points[i].Y);
+            _scratchPath.Close();
+            return _scratchPath;
         }
 
         public void FillPolygon(Color color, Point[] points)
         {
             if (points == null || points.Length < 3 || color.A == 0) return;
-            using var path = Poly(points);
+            var path = Poly(points);
             _fill.Color = color.ToSkColor();
             _canvas.DrawPath(path, _fill);
         }
@@ -395,7 +499,7 @@ namespace TradingHub.Rendering.Context
         public void FillPolygon(Color startColor, Color endColor, Point[] points, bool isVertical)
         {
             if (points == null || points.Length < 3) return;
-            using var path = Poly(points);
+            var path = Poly(points);
             var b = path.Bounds;
             using var shader = SKShader.CreateLinearGradient(
                 new SKPoint(b.Left, b.Top),
@@ -408,16 +512,16 @@ namespace TradingHub.Rendering.Context
         public void DrawPolygon(RenderPen pen, Point[] points)
         {
             if (pen == null || points == null || points.Length < 2) return;
-            using var path = Poly(points);
+            var path = Poly(points);
             _canvas.DrawPath(path, Stroke(pen));
         }
 
         public void DrawArc(RenderPen pen, Rectangle rect, float startAngle, float sweepAngle)
         {
             if (pen == null) return;
-            using var path = new SKPath();
-            path.AddArc(new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom), startAngle, sweepAngle);
-            _canvas.DrawPath(path, Stroke(pen));
+            _scratchPath.Rewind();
+            _scratchPath.AddArc(new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom), startAngle, sweepAngle);
+            _canvas.DrawPath(_scratchPath, Stroke(pen));
         }
 
         // ------------------------------------------------------------------ recorte

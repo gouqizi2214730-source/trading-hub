@@ -48,6 +48,8 @@ public sealed class AccountCenter
 {
     private readonly AppServices _svc;
     private readonly Dictionary<string, (int Count, RoundTripResult Result)> _cache = new();
+    private string? _cachedTzId;
+    private TimeZoneInfo? _cachedTz;
 
     public AccountCenter(AppServices svc)
     {
@@ -61,27 +63,40 @@ public sealed class AccountCenter
     {
         get
         {
+            string? id = _svc.Settings.TimeZoneId;
+            if (_cachedTz != null && string.Equals(_cachedTzId, id, StringComparison.Ordinal)) return _cachedTz;
+            TimeZoneInfo tz;
             try
             {
-                return _svc.Settings.TimeZoneId is { Length: > 0 } id ? TimeZoneInfo.FindSystemTimeZoneById(id) : TimeZoneInfo.Local;
+                tz = id is { Length: > 0 } ? TimeZoneInfo.FindSystemTimeZoneById(id) : TimeZoneInfo.Local;
             }
             catch (TimeZoneNotFoundException)
             {
-                return TimeZoneInfo.Local;
+                tz = TimeZoneInfo.Local;
             }
+
+            _cachedTzId = id;
+            _cachedTz = tz;
+            return tz;
         }
     }
 
     public DateTime ToLocal(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), TimeZone);
 
-    public bool IsToday(DateTime utc) => ToLocal(utc).Date == ToLocal(DateTime.UtcNow).Date;
+    public bool IsToday(DateTime utc)
+    {
+        var tz = TimeZone;
+        return TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), tz).Date
+            == TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz).Date;
+    }
 
-    public IReadOnlyList<AccountEntry> Accounts()
+    public IReadOnlyList<AccountEntry> Accounts(bool connectSessions = true)
     {
         var list = new List<AccountEntry> { new(SimId, "Cuenta simulada", AccountKind.Sim, false, true) };
         foreach (var p in _svc.Connections.Enabled.Where(p => p.IsRithmic && !string.IsNullOrWhiteSpace(p.RithmicUser)))
         {
-            var session = _svc.RithmicSessionFor(p);
+            var session = connectSessions ? _svc.RithmicSessionFor(p) : _svc.TryGetRithmicSession(p);
+            if (session == null) continue;
             foreach (var a in session.Accounts)
             {
                 bool real = !session.IsPractice;
@@ -92,7 +107,8 @@ public sealed class AccountCenter
 
         foreach (var p in _svc.Connections.Enabled.Where(p => p.Kind == ConnectionKind.Tradovate && !string.IsNullOrWhiteSpace(p.TradovateUser)))
         {
-            var session = _svc.TradovateSessionFor(p);
+            var session = connectSessions ? _svc.TradovateSessionFor(p) : _svc.TryGetTradovateSession(p);
+            if (session == null) continue;
             foreach (var a in session.Accounts)
             {
                 bool real = !session.IsDemo;
@@ -121,8 +137,18 @@ public sealed class AccountCenter
     {
         var fills = _svc.Journal.FillsOf(SimId);
         var r = Analysis(SimId, fills);
-        decimal open = _svc.SimBrokers.Sum(b => b.Position?.UnrealizedPnL ?? 0);
-        decimal today = r.Realized.Where(x => IsToday(x.Time)).Sum(x => x.Net);
+        decimal open = 0;
+        foreach (var b in _svc.SimBrokers) open += b.Position?.UnrealizedPnL ?? 0;
+        var tz = TimeZone;
+        var todayDate = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz).Date;
+        decimal today = 0;
+        for (int i = 0; i < r.Realized.Count; i++)
+        {
+            var x = r.Realized[i];
+            if (TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(x.Time, DateTimeKind.Utc), tz).Date == todayDate)
+                today += x.Net;
+        }
+
         return (today + open, _svc.Settings.SimStartBalance + r.RealizedNet + open);
     }
 
@@ -131,8 +157,24 @@ public sealed class AccountCenter
         var s = new AccountSnapshot { Account = a };
         s.Fills = _svc.Journal.FillsOf(a.Id);
         s.Analysis = Analysis(a.Id, s.Fills);
-        s.TradesToday = s.Analysis.Trades.Count(t => IsToday(t.CloseTime));
-        decimal realizedToday = s.Analysis.Realized.Where(x => IsToday(x.Time)).Sum(x => x.Net);
+        var tz = TimeZone;
+        var todayDate = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz).Date;
+        int tradesToday = 0;
+        for (int i = 0; i < s.Analysis.Trades.Count; i++)
+        {
+            if (TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(s.Analysis.Trades[i].CloseTime, DateTimeKind.Utc), tz).Date == todayDate)
+                tradesToday++;
+        }
+
+        s.TradesToday = tradesToday;
+        decimal realizedToday = 0;
+        for (int i = 0; i < s.Analysis.Realized.Count; i++)
+        {
+            var x = s.Analysis.Realized[i];
+            if (TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(x.Time, DateTimeKind.Utc), tz).Date == todayDate)
+                realizedToday += x.Net;
+        }
+
         if (a.Kind == AccountKind.Sim) FillSim(s, realizedToday);
         else if (a.Kind == AccountKind.Tradovate) FillTradovate(s, realizedToday);
         else FillRithmic(s, realizedToday);

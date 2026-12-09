@@ -213,7 +213,13 @@ public sealed class IndicatorsWindow : Window
                 var item = new ListBoxItem { Content = row, Tag = i, Padding = new Thickness(18, 4, 8, 4) };
                 string? tip = Layout.Names.ContainsKey(i.Type.FullName!) ? $"{TradingHub.Rendering.UiText.Tr(i.Name)}\n{i.Description}".Trim() : i.Description;
                 if (!string.IsNullOrWhiteSpace(tip)) ToolTip.SetTip(item, tip);
-                item.ContextMenu = LibraryMenu(i, g);
+                var infoCap = i;
+                var groupCap = g;
+                item.ContextRequested += (_, e) =>
+                {
+                    LibraryMenu(infoCap, groupCap).Open(item);
+                    e.Handled = true;
+                };
                 if (q.Length == 0) Draggable(item, i);
                 _available.Items.Add(item);
             }
@@ -246,7 +252,11 @@ public sealed class IndicatorsWindow : Window
             LibraryChanged();
             e.Handled = true;
         };
-        header.ContextMenu = GroupMenu(g);
+        header.ContextRequested += (_, e) =>
+        {
+            GroupMenu(g).Open(header);
+            e.Handled = true;
+        };
         return header;
     }
 

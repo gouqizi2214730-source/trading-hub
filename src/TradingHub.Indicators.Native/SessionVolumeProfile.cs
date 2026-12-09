@@ -271,18 +271,22 @@ public class SessionVolumeProfile : Indicator
 
     private void AddTo(Dictionary<long, (decimal Bid, decimal Ask)> dict, int bar, ref long minTick, ref long maxTick)
     {
-        decimal unit = UnitTick;
-        foreach (var lvl in GetTickLevels(bar))
+        long minT = minTick, maxT = maxTick;
+        VisitTickLevels(bar, (k, bid, ask, between) =>
         {
-            long k = (long)Math.Round(lvl.Price / unit);
-            if (k < minTick) minTick = k;
-            if (k > maxTick) maxTick = k;
+            if (bid + ask + between <= 0) return;
+            if (k < minT) minT = k;
+            if (k > maxT) maxT = k;
             dict.TryGetValue(k, out var v);
-            dict[k] = (v.Bid + lvl.Bid, v.Ask + lvl.Ask);
-        }
+            decimal half = between / 2m;
+            dict[k] = (v.Bid + bid + half, v.Ask + ask + (between - half));
+        });
+        minTick = minT;
+        maxTick = maxT;
     }
 
-    private decimal Tick => InstrumentInfo is { TickSize: > 0 } i ? i.TickSize : 0;
+    private decimal Tick => InstrumentInfo is { InstrumentTickSize: > 0 } ii ? ii.InstrumentTickSize
+        : InstrumentInfo is { TickSize: > 0 } i ? i.TickSize : 0;
 
     /// <summary>El alto de cada fila del perfil en precio (múltiplo del tick).</summary>
     private decimal RowSizeFor(long minTick, long maxTick)
@@ -295,6 +299,8 @@ public class SessionVolumeProfile : Indicator
         return tick * Math.Max(1, ticks);
     }
 
+    private readonly Dictionary<long, (decimal Bid, decimal Ask)> _rowScratch = new(256);
+
     private void Finish(Profile p, int liveBar)
     {
         decimal unit = UnitTick;
@@ -302,51 +308,69 @@ public class SessionVolumeProfile : Indicator
         List<(long TickIdx, decimal Bid, decimal Ask)>? liveLevels = null;
         if (liveBar >= 0)
         {
-            liveLevels = new List<(long, decimal, decimal)>();
-            foreach (var lvl in GetTickLevels(liveBar))
+            liveLevels = new List<(long, decimal, decimal)>(32);
+            VisitTickLevels(liveBar, (k, bid, ask, between) =>
             {
-                long k = (long)Math.Round(lvl.Price / unit);
+                if (bid + ask + between <= 0) return;
                 if (k < minT) minT = k;
                 if (k > maxT) maxT = k;
-                liveLevels.Add((k, lvl.Bid, lvl.Ask));
-            }
+                decimal half = between / 2m;
+                liveLevels.Add((k, bid + half, ask + (between - half)));
+            });
         }
 
         p.RowSize = RowSizeFor(minT, maxT);
-        decimal rowStep = p.RowSize > 0 ? p.RowSize : unit;
-        var rows = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>();
+        long rowTicks = p.RowSize > 0 && unit > 0 ? Math.Max(1L, (long)Math.Round(p.RowSize / unit)) : 1L;
+        _rowScratch.Clear();
+
+        static long FloorRow(long tickIdx, long step)
+        {
+            long q = tickIdx / step;
+            return (tickIdx ^ step) < 0 && q * step != tickIdx ? q - 1 : q;
+        }
 
         foreach (var (k, v) in p.Committed)
         {
-            decimal price = k * unit;
-            decimal key = p.RowSize > 0 && p.RowSize != Tick ? Math.Floor(price / rowStep) * rowStep : price;
-            rows.TryGetValue(key, out var r);
-            rows[key] = (r.Bid + v.Bid, r.Ask + v.Ask);
+            long rk = rowTicks > 1 ? FloorRow(k, rowTicks) * rowTicks : k;
+            _rowScratch.TryGetValue(rk, out var r);
+            _rowScratch[rk] = (r.Bid + v.Bid, r.Ask + v.Ask);
         }
 
         if (liveLevels != null)
         {
             foreach (var (k, b, a) in liveLevels)
             {
-                decimal price = k * unit;
-                decimal key = p.RowSize > 0 && p.RowSize != Tick ? Math.Floor(price / rowStep) * rowStep : price;
-                rows.TryGetValue(key, out var r);
-                rows[key] = (r.Bid + b, r.Ask + a);
+                long rk = rowTicks > 1 ? FloorRow(k, rowTicks) * rowTicks : k;
+                _rowScratch.TryGetValue(rk, out var r);
+                _rowScratch[rk] = (r.Bid + b, r.Ask + a);
             }
         }
 
-        p.Rows = rows;
         p.MaxVolume = 0;
         p.Total = 0;
-        int n = rows.Count;
-        if (n == 0) return;
+        int n = _rowScratch.Count;
+        if (n == 0)
+        {
+            p.Rows = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>();
+            return;
+        }
 
-        // Expansión O(N) del área de valor sobre arreglos planos contiguos (sin búsquedas O(log N) en árbol)
+        // Ordenar ticks enteros en arreglo plano contiguo (cero árbol RB durante agregación)
+        var tickKeys = new long[n];
+        int ki = 0;
+        foreach (var k in _rowScratch.Keys) tickKeys[ki++] = k;
+        Array.Sort(tickKeys, 0, n);
+
+        var rows = new SortedDictionary<decimal, (decimal Bid, decimal Ask)>();
         var prices = new decimal[n];
         var vols = new decimal[n];
-        int idx = 0, pocIdx = 0;
-        foreach (var (price, v) in rows)
+        int pocIdx = 0;
+        for (int idx = 0; idx < n; idx++)
         {
+            long tk = tickKeys[idx];
+            var v = _rowScratch[tk];
+            decimal price = tk * unit;
+            rows[price] = v;
             decimal vol = v.Bid + v.Ask;
             prices[idx] = price;
             vols[idx] = vol;
@@ -357,9 +381,9 @@ public class SessionVolumeProfile : Indicator
                 p.Poc = price;
                 pocIdx = idx;
             }
-
-            idx++;
         }
+
+        p.Rows = rows;
 
         int up = pocIdx, dn = pocIdx;
         decimal acc = vols[pocIdx];

@@ -129,18 +129,64 @@ public static class KlineHistory
         return res;
     }
 
-    /// <summary>Hasta cuándo hay velas guardadas de un instrumento (del mes en curso o del último mes), o null.</summary>
+    private const int CacheMagic = 0x4C4B4854; // "THKL"
+    private const int CacheVersion = 2;
+
+    /// <summary>Hasta cuándo hay velas guardadas de un instrumento (lee solo el encabezado O(1) en v2), o null.</summary>
     public static DateTime? CachedUntil(IKlineHistory source, Instrument inst, int minutes)
     {
         if (CacheRoot == null) return null;
         var month = new DateTime(DateTime.UtcNow.Year, DateTime.UtcNow.Month, 1, 0, 0, 0, DateTimeKind.Utc);
         for (int i = 0; i < 3; i++, month = month.AddMonths(-1))
         {
-            var part = ReadCache(inst, month, minutes, source.CacheTag, partial: true) ?? ReadCache(inst, month, minutes, source.CacheTag, partial: false);
-            if (part is { Count: > 0 }) return FromMs(part[^1].OpenTimeMs).AddMinutes(minutes);
+            long? lastMs = ReadLastOpenTimeMs(inst, month, minutes, source.CacheTag, partial: true)
+                           ?? ReadLastOpenTimeMs(inst, month, minutes, source.CacheTag, partial: false);
+            if (lastMs is { } ms) return FromMs(ms).AddMinutes(minutes);
         }
 
         return null;
+    }
+
+    private static long? ReadLastOpenTimeMs(Instrument inst, DateTime month, int minutes, string tag, bool partial)
+    {
+        try
+        {
+            var path = CachePath(inst, month, minutes, tag, partial);
+            if (!File.Exists(path)) return null;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var r = new BinaryReader(fs);
+            if (fs.Length >= 20)
+            {
+                int magic = r.ReadInt32();
+                if (magic == CacheMagic)
+                {
+                    int ver = r.ReadInt32();
+                    if (ver == CacheVersion)
+                    {
+                        int count = r.ReadInt32();
+                        long lastOpenMs = r.ReadInt64();
+                        return count > 0 ? lastOpenMs : null;
+                    }
+                }
+            }
+
+            // legado sin encabezado: saltar directo al último registro (105 bytes/registro)
+            fs.Position = 0;
+            int n = r.ReadInt32();
+            if (n <= 0) return null;
+            long lastOffset = 4L + (long)(n - 1) * 105L;
+            if (lastOffset + 8 <= fs.Length)
+            {
+                fs.Position = lastOffset;
+                return r.ReadInt64();
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string CachePath(Instrument inst, DateTime month, int minutes, string tag, bool partial = false)
@@ -155,8 +201,23 @@ public static class KlineHistory
         {
             var path = CachePath(inst, month, minutes, tag, partial);
             if (!File.Exists(path)) return null;
-            using var r = new BinaryReader(File.OpenRead(path));
-            int n = r.ReadInt32();
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16);
+            using var r = new BinaryReader(fs);
+            int first = r.ReadInt32();
+            int n;
+            if (first == CacheMagic)
+            {
+                int ver = r.ReadInt32();
+                if (ver != CacheVersion) return null;
+                n = r.ReadInt32();
+                _ = r.ReadInt64(); // lastOpenTimeMs
+            }
+            else
+            {
+                n = first;
+            }
+
+            if (n < 0 || n > 1_000_000) return null;
             var list = new List<Kline>(n);
             for (int i = 0; i < n; i++)
             {
@@ -176,14 +237,19 @@ public static class KlineHistory
 
     private static void WriteCache(Instrument inst, DateTime month, int minutes, List<Kline> klines, string tag, bool partial = false)
     {
+        string? tmp = null;
         try
         {
             var path = CachePath(inst, month, minutes, tag, partial);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var tmp = path + ".tmp";
-            using (var w = new BinaryWriter(File.Create(tmp)))
+            tmp = TradingHub.Common.AtomicFile.TempPath(path);
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16))
+            using (var w = new BinaryWriter(fs))
             {
+                w.Write(CacheMagic);
+                w.Write(CacheVersion);
                 w.Write(klines.Count);
+                w.Write(klines.Count > 0 ? klines[^1].OpenTimeMs : 0L);
                 foreach (var k in klines)
                 {
                     w.Write(k.OpenTimeMs);
@@ -198,11 +264,17 @@ public static class KlineHistory
             }
 
             File.Move(tmp, path, overwrite: true);
+            tmp = null;
             // el mes entero reemplaza al parcial
-            if (!partial) File.Delete(CachePath(inst, month, minutes, tag, partial: true));
+            if (!partial)
+            {
+                var pPath = CachePath(inst, month, minutes, tag, partial: true);
+                if (File.Exists(pPath)) File.Delete(pPath);
+            }
         }
         catch
         {
+            if (tmp != null) try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             // sin caché: la próxima vez se baja de nuevo
         }
     }

@@ -154,6 +154,7 @@ namespace TradingHub.Indicators
     public static class VolumeFormat
     {
         private static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
+        private static readonly string[] SmallFormats = { "0", "0.#", "0.##", "0.###", "0.####" };
 
         public static string Compact(decimal v, int decimals = 0)
         {
@@ -165,7 +166,7 @@ namespace TradingHub.Indicators
             if (decimals <= 0 || a >= 100m) return sign + Math.Round(a, 0).ToString("0", Inv);
             if (a >= 10m) return sign + a.ToString("0.#", Inv);
             if (a >= 1m) return sign + a.ToString(decimals >= 2 ? "0.##" : "0.#", Inv);
-            return sign + a.ToString("0." + new string('#', Math.Min(decimals, 4)), Inv);
+            return sign + a.ToString(SmallFormats[Math.Clamp(decimals, 0, 4)], Inv);
         }
     }
 

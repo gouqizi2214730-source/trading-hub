@@ -438,16 +438,24 @@ public static class Optimizer
         if (trades.Count < 2) return res;
         var rnd = new Random(seed);
         var pnls = trades.Select(t => t.NetPnl).ToArray();
+        var order = new decimal[pnls.Length];
         var dds = new decimal[runs];
         int ruined = 0;
         for (int r = 0; r < runs; r++)
         {
-            var order = pnls.OrderBy(_ => rnd.Next()).ToArray();
+            // Barajado Fisher-Yates O(N) insesgado y sin asignaciones por iteración
+            Array.Copy(pnls, order, pnls.Length);
+            for (int i = order.Length - 1; i > 0; i--)
+            {
+                int j = rnd.Next(i + 1);
+                (order[i], order[j]) = (order[j], order[i]);
+            }
+
             decimal eq = capital, peak = capital, maxDd = 0;
             List<decimal>? curve = r < 40 ? new List<decimal>(order.Length + 1) { capital } : null;
-            foreach (var p in order)
+            for (int i = 0; i < order.Length; i++)
             {
-                eq += p;
+                eq += order[i];
                 peak = Math.Max(peak, eq);
                 maxDd = Math.Max(maxDd, peak - eq);
                 curve?.Add(eq);

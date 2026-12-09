@@ -82,8 +82,15 @@ public static class GpuCompute
     private static void BinKernel(Index1D i, ArrayView<long> prices, ArrayView<double> vols, ArrayView<byte> sides, long lo, ArrayView<double> bid, ArrayView<double> ask)
     {
         long idx = prices[i] - lo;
-        if (sides[i] == 1) Atomic.Add(ref ask[idx], vols[i]);
-        else Atomic.Add(ref bid[idx], vols[i]);
+        byte s = sides[i];
+        if (s == (byte)TradeSide.Buy) Atomic.Add(ref ask[idx], vols[i]);
+        else if (s == (byte)TradeSide.Sell) Atomic.Add(ref bid[idx], vols[i]);
+        else
+        {
+            double half = vols[i] * 0.5;
+            Atomic.Add(ref bid[idx], half);
+            Atomic.Add(ref ask[idx], half);
+        }
     }
 
     /// <summary>Resultado del agrupado: volumen vendedor y comprador por tick, desde <see cref="Low"/>.</summary>
@@ -109,7 +116,7 @@ public static class GpuCompute
         }
 
         long span = hi - lo + 1;
-        if (span > 50_000_000) return null; // demasiados precios distintos: no es un perfil razonable
+        if (span <= 0 || span > 4_000_000) return null; // acota el arreglo denso a <= 64 MB (evita asignaciones LOH de ~1 GB)
         int n = b - a;
         var bins = new Bins { Low = lo, High = hi, Bid = new double[span], Ask = new double[span] };
         if (n >= MinTradesForGpu && Accelerator() is { } acc && _bin != null)
@@ -121,9 +128,10 @@ public static class GpuCompute
                 var sides = new byte[n];
                 for (int i = 0; i < n; i++)
                 {
-                    prices[i] = store.GetPriceTicks(a + i);
-                    vols[i] = (double)store.GetVolume(a + i);
-                    sides[i] = (byte)store.GetSide(a + i);
+                    store.ReadAt(a + i, out _, out _, out long pt, out decimal v, out var sd);
+                    prices[i] = pt;
+                    vols[i] = (double)v;
+                    sides[i] = (byte)sd;
                 }
 
                 lock (Lock)
@@ -153,14 +161,22 @@ public static class GpuCompute
             }
         }
 
-        // CPU: en paralelo por tramos, cada hilo con sus propios acumuladores y se suman al final
-        if (n < 200_000 || span > 4_000_000)
+        // CPU: solo paraleliza con arreglos por hilo cuando span <= 65_536 (máx. ~16 MB totales, nunca 1 GB LOH)
+        if (n < 200_000 || span > 65_536)
         {
             for (int i = a; i < b; i++)
             {
-                long idx = store.GetPriceTicks(i) - lo;
-                if (store.GetSide(i) == TradeSide.Buy) bins.Ask[idx] += (double)store.GetVolume(i);
-                else bins.Bid[idx] += (double)store.GetVolume(i);
+                store.ReadAt(i, out _, out _, out long pt, out decimal v, out var side);
+                long idx = pt - lo;
+                double dv = (double)v;
+                if (side == TradeSide.Buy) bins.Ask[idx] += dv;
+                else if (side == TradeSide.Sell) bins.Bid[idx] += dv;
+                else
+                {
+                    double half = dv * 0.5;
+                    bins.Bid[idx] += half;
+                    bins.Ask[idx] += half;
+                }
             }
 
             return bins;
@@ -175,9 +191,17 @@ public static class GpuCompute
             int from = a + (int)((long)n * k / parts), to = a + (int)((long)n * (k + 1) / parts);
             for (int i = from; i < to; i++)
             {
-                long idx = store.GetPriceTicks(i) - lo;
-                if (store.GetSide(i) == TradeSide.Buy) pa[idx] += (double)store.GetVolume(i);
-                else pb[idx] += (double)store.GetVolume(i);
+                store.ReadAt(i, out _, out _, out long pt, out decimal v, out var side);
+                long idx = pt - lo;
+                double dv = (double)v;
+                if (side == TradeSide.Buy) pa[idx] += dv;
+                else if (side == TradeSide.Sell) pb[idx] += dv;
+                else
+                {
+                    double half = dv * 0.5;
+                    pb[idx] += half;
+                    pa[idx] += half;
+                }
             }
 
             partial[k] = (pb, pa);

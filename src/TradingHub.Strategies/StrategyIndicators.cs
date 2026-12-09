@@ -206,16 +206,19 @@ public sealed class Atr : Series
     }
 }
 
-/// <summary>Máximo de las últimas N velas.</summary>
+/// <summary>Máximo de las últimas N velas (ventana deslizante con cola monótona O(1) amortizado).</summary>
 public sealed class Highest : Series
 {
     private readonly int _period;
     private readonly PriceSource _source;
+    private readonly (int Index, decimal Value)[] _deque;
+    private int _head, _tail, _count, _step;
 
     internal Highest(int period, PriceSource source)
     {
         _period = Math.Max(1, period);
         _source = source;
+        _deque = new (int, decimal)[_period + 1];
         Name = $"Máximo({_period})";
     }
 
@@ -223,22 +226,46 @@ public sealed class Highest : Series
 
     internal override void Update(BarSeries bars)
     {
-        decimal m = decimal.MinValue;
-        for (int i = 0; i < _period && i < bars.Count; i++) m = Math.Max(m, Source(bars[i], _source));
-        Push(m);
+        decimal v = Source(bars[0], _source);
+        int idx = _step++;
+        int cap = _deque.Length;
+        while (_count > 0 && _deque[_head].Index <= idx - _period)
+        {
+            _head = (_head + 1) % cap;
+            _count--;
+        }
+
+        while (_count > 0)
+        {
+            int back = (_tail - 1 + cap) % cap;
+            if (_deque[back].Value <= v)
+            {
+                _tail = back;
+                _count--;
+            }
+            else break;
+        }
+
+        _deque[_tail] = (idx, v);
+        _tail = (_tail + 1) % cap;
+        _count++;
+        Push(_deque[_head].Value);
     }
 }
 
-/// <summary>Mínimo de las últimas N velas.</summary>
+/// <summary>Mínimo de las últimas N velas (ventana deslizante con cola monótona O(1) amortizado).</summary>
 public sealed class Lowest : Series
 {
     private readonly int _period;
     private readonly PriceSource _source;
+    private readonly (int Index, decimal Value)[] _deque;
+    private int _head, _tail, _count, _step;
 
     internal Lowest(int period, PriceSource source)
     {
         _period = Math.Max(1, period);
         _source = source;
+        _deque = new (int, decimal)[_period + 1];
         Name = $"Mínimo({_period})";
     }
 
@@ -246,35 +273,78 @@ public sealed class Lowest : Series
 
     internal override void Update(BarSeries bars)
     {
-        decimal m = decimal.MaxValue;
-        for (int i = 0; i < _period && i < bars.Count; i++) m = Math.Min(m, Source(bars[i], _source));
-        Push(m);
+        decimal v = Source(bars[0], _source);
+        int idx = _step++;
+        int cap = _deque.Length;
+        while (_count > 0 && _deque[_head].Index <= idx - _period)
+        {
+            _head = (_head + 1) % cap;
+            _count--;
+        }
+
+        while (_count > 0)
+        {
+            int back = (_tail - 1 + cap) % cap;
+            if (_deque[back].Value >= v)
+            {
+                _tail = back;
+                _count--;
+            }
+            else break;
+        }
+
+        _deque[_tail] = (idx, v);
+        _tail = (_tail + 1) % cap;
+        _count++;
+        Push(_deque[_head].Value);
     }
 }
 
-/// <summary>Desvío estándar de las últimas N velas.</summary>
+/// <summary>Desvío estándar de las últimas N velas (búfer circular sin asignaciones LINQ).</summary>
 public sealed class StdDev : Series
 {
     private readonly int _period;
     private readonly PriceSource _source;
-    private readonly Queue<decimal> _window = new();
+    private readonly decimal[] _ring;
+    private int _pos, _count;
+    private decimal _sum;
 
     internal StdDev(int period, PriceSource source)
     {
         _period = Math.Max(2, period);
         _source = source;
+        _ring = new decimal[_period];
         Name = $"Desvío({_period})";
     }
 
-    public override bool IsReady => _window.Count >= _period;
+    public override bool IsReady => _count >= _period;
 
     internal override void Update(BarSeries bars)
     {
-        _window.Enqueue(Source(bars[0], _source));
-        if (_window.Count > _period) _window.Dequeue();
-        decimal mean = _window.Average();
-        double var = _window.Sum(x => (double)((x - mean) * (x - mean))) / _window.Count;
-        Push((decimal)Math.Sqrt(var));
+        decimal v = Source(bars[0], _source);
+        if (_count < _period)
+        {
+            _ring[_pos] = v;
+            _sum += v;
+            _count++;
+        }
+        else
+        {
+            _sum -= _ring[_pos];
+            _ring[_pos] = v;
+            _sum += v;
+        }
+
+        _pos = (_pos + 1) % _period;
+        decimal mean = _sum / _count;
+        double sumSq = 0;
+        for (int i = 0; i < _count; i++)
+        {
+            double d = (double)(_ring[i] - mean);
+            sumSq += d * d;
+        }
+
+        Push((decimal)Math.Sqrt(sumSq / _count));
     }
 }
 

@@ -50,6 +50,7 @@ internal sealed class SleepGuard : IDisposable
     private bool _held;
     private Process? _helper;
     private DateTime _lastLidCheck;
+    private bool? _lastAcOnlyFlag;
 
     /// <summary>Sobre qué carpeta se arma el aviso para el ayudante (existe mientras la tapa cerrada tenga que funcionar).</summary>
     public string FlagDirectory { get; set; } = AppPaths.Root;
@@ -90,14 +91,18 @@ internal sealed class SleepGuard : IDisposable
         if (!SupportsLidClosed) return;
 
         // tapa cerrada: se arranca recién cuando hay algo que lo necesita y se mantiene mientras esté activado
-        try
+        if (_lastAcOnlyFlag != onlyOnPower)
         {
-            if (onlyOnPower) File.WriteAllText(AcOnlyFlag, "1");
-            else if (File.Exists(AcOnlyFlag)) File.Delete(AcOnlyFlag);
-        }
-        catch
-        {
-            // sin carpeta: se reintenta
+            try
+            {
+                if (onlyOnPower) File.WriteAllText(AcOnlyFlag, "1");
+                else if (File.Exists(AcOnlyFlag)) File.Delete(AcOnlyFlag);
+                _lastAcOnlyFlag = onlyOnPower;
+            }
+            catch
+            {
+                // sin carpeta: se reintenta
+            }
         }
 
         if (lidClosed && needed && !LidHelperRunning && (DateTime.UtcNow - _lastLidCheck).TotalSeconds > 30) StartLidHelper();

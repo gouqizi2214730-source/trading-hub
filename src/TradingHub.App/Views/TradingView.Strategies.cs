@@ -52,6 +52,8 @@ public sealed class ChartStrategy
     /// <summary>Lo que dibujó la estrategia sobre la historia (rangos, niveles, líneas…).</summary>
     internal StrategyCanvas? HistoryCanvas;
     internal string DrawingsKey = "";
+    internal decimal CachedStrategyQuantity = 1m;
+    internal (DateTime Opened, decimal Avg, DateTime LastTime, decimal LastPrice, bool IsLong) LastOpenLinkKey;
 }
 
 public sealed partial class TradingView
@@ -278,6 +280,8 @@ public sealed partial class TradingView
 
             runner.Start();
             cs.Runner = runner;
+            cs.CachedStrategyQuantity = LiveCenter.QuantityOf(runner.StrategyInstance.GetParameters());
+            cs.LastOpenLinkKey = default;
             if (cs.Live)
             {
                 _svc.Runners.RemoveAll(r => !r.IsRunning && !r.IsClosing);
@@ -464,7 +468,7 @@ public sealed partial class TradingView
     /// <summary>Estado de una que ejecuta, con cuántos contratos y de cuál manda cada orden («en vivo · Cuenta simulada · 1 NQ por orden»).</summary>
     private string LiveStatus(ChartStrategy cs, LiveStrategyRunner runner)
     {
-        decimal units = runner.UnitsFor(LiveCenter.QuantityOf(runner.StrategyInstance.GetParameters()));
+        decimal units = runner.UnitsFor(cs.CachedStrategyQuantity);
         string each = units > 0 ? $"{units.ToString("0.####", TradingHub.Common.UiCulture.Current)} {runner.ExecInstrument.Symbol} por orden" : "tamaño en cero";
         return $"en vivo · {runner.Account.Name} · {each}";
     }
@@ -497,7 +501,12 @@ public sealed partial class TradingView
         var data = model.Data;
         if (data.Trades.Count == 0) return;
         decimal last = data.LastPrice;
-        var link = new TradeLink(opened, model.Instrument.RoundPrice(average), data.Trades.LastTime, last, isLong, openPnl(last));
+        DateTime lastTime = data.Trades.LastTime;
+        decimal roundedAvg = model.Instrument.RoundPrice(average);
+        var linkKey = (opened, roundedAvg, lastTime, last, isLong);
+        if (linkKey == cs.LastOpenLinkKey && cs.Overlay.Links.Count == cs.BaseLinks.Count + 1) return;
+        cs.LastOpenLinkKey = linkKey;
+        var link = new TradeLink(opened, roundedAvg, lastTime, last, isLong, openPnl(last));
         var links = new List<TradeLink>(cs.BaseLinks.Count + 1);
         links.AddRange(cs.BaseLinks);
         links.Add(link);

@@ -40,6 +40,12 @@ public sealed class AlertCenter
     /// <summary>Últimas alertas (las más nuevas al final).</summary>
     public List<AlertEvent> Recent { get; } = new();
 
+    /// <summary>Copia segura para lectura concurrente desde la UI.</summary>
+    public AlertEvent[] RecentSnapshot()
+    {
+        lock (_lock) return Recent.ToArray();
+    }
+
     /// <summary>Se dispara en el hilo de UI con cada alerta (la vista muestra el aviso).</summary>
     public event Action<AlertEvent>? Raised;
 
@@ -65,14 +71,17 @@ public sealed class AlertCenter
 
     private void Append(AlertEvent ev)
     {
-        try
+        lock (_lock)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_logPath)!);
-            File.AppendAllText(_logPath, JsonSerializer.Serialize(ev) + Environment.NewLine);
-        }
-        catch
-        {
-            // sin registro en disco: sigue en memoria
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_logPath)!);
+                File.AppendAllText(_logPath, JsonSerializer.Serialize(ev) + Environment.NewLine);
+            }
+            catch
+            {
+                // sin registro en disco: sigue en memoria
+            }
         }
     }
 
@@ -83,15 +92,18 @@ public sealed class AlertCenter
         {
             if (!File.Exists(_logPath)) return;
             var lines = File.ReadLines(_logPath).TakeLast(200);
-            foreach (var l in lines)
+            lock (_lock)
             {
-                try
+                foreach (var l in lines)
                 {
-                    if (JsonSerializer.Deserialize<AlertEvent>(l) is { } ev) Recent.Add(ev);
-                }
-                catch
-                {
-                    // línea rota
+                    try
+                    {
+                        if (JsonSerializer.Deserialize<AlertEvent>(l) is { } ev) Recent.Add(ev);
+                    }
+                    catch
+                    {
+                        // línea rota
+                    }
                 }
             }
         }

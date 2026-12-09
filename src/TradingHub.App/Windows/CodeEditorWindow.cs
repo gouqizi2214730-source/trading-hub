@@ -125,7 +125,7 @@ internal sealed class CodeEditorWindow : Window
         _files.Items.Clear();
         foreach (var f in Directory.EnumerateFiles(AppPaths.UserIndicators, "*.*", SearchOption.AllDirectories)
                      .Where(f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".kvs", StringComparison.OrdinalIgnoreCase))
-                     .Where(f => !f.Contains("/bin/") && !f.Contains("/obj/")).OrderBy(f => f))
+                     .Where(f => !TradingHub.Scripting.ScriptCompiler.IsBuildArtifactPath(f)).OrderBy(f => f))
         {
             bool kvs = f.EndsWith(".kvs", StringComparison.OrdinalIgnoreCase);
             var row = Ui.H(8, Ui.Icon(kvs ? MaterialIconKind.ScriptTextOutline : MaterialIconKind.LanguageCsharp, 16, Ui.Accent), new TextBlock { Text = Path.GetRelativePath(AppPaths.UserIndicators, f), TextTrimming = TextTrimming.CharacterEllipsis });

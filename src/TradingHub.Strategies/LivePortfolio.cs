@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using TradingHub.Common;
 
 namespace TradingHub.Strategies;
 
@@ -8,7 +9,7 @@ namespace TradingHub.Strategies;
 /// se ejecutó (por ejemplo MNQ aunque la estrategia mire el NQ); los llenados viejos no los tienen y usan los del
 /// instrumento de la estrategia.
 /// </summary>
-public sealed record LiveFill(DateTime Time, bool Buy, decimal Quantity, decimal Price, string? Symbol = null, decimal PointValue = 0);
+public sealed record LiveFill(DateTime Time, bool Buy, decimal Quantity, decimal Price, string? Symbol = null, decimal PointValue = 0, decimal Commission = 0);
 
 /// <summary>
 /// Contabilidad propia de una estrategia en vivo: sus llenados, su posición (aunque otras estrategias
@@ -18,6 +19,7 @@ public sealed class LiveLedger
 {
     private DateTime _openTime;
     private int _number;
+    private decimal _openCommission;
 
     public LiveLedger(string key, decimal pointValue)
     {
@@ -58,32 +60,41 @@ public sealed class LiveLedger
                 _openTime = f.Time;
                 OpenSymbol = f.Symbol;
                 OpenPointValue = pv;
+                _openCommission = 0m;
             }
 
             decimal total = Math.Abs(before) + f.Quantity;
             AveragePrice = total > 0 ? (AveragePrice * Math.Abs(before) + f.Price * f.Quantity) / total : f.Price;
+            _openCommission += f.Commission;
             Position = before + signed;
             return;
         }
 
         decimal closing = Math.Min(Math.Abs(before), f.Quantity);
-        decimal pnl = (f.Price - AveragePrice) * closing * Math.Sign(before) * (OpenPointValue > 0 ? OpenPointValue : pv);
-        Realized += pnl;
-        Trades.Add(new ClosedTrade(++_number, before > 0, _openTime, AveragePrice, f.Time, f.Price, closing, pnl, 0, 0, 0, "", "", 0));
+        decimal gross = (f.Price - AveragePrice) * closing * Math.Sign(before) * (OpenPointValue > 0 ? OpenPointValue : pv);
+        decimal entryComm = Math.Abs(before) > 0 ? _openCommission * closing / Math.Abs(before) : 0m;
+        decimal exitComm = f.Quantity > 0 ? f.Commission * closing / f.Quantity : 0m;
+        decimal totalComm = entryComm + exitComm;
+        _openCommission -= entryComm;
+        decimal net = gross - totalComm;
+        Realized += net;
+        Trades.Add(new ClosedTrade(++_number, before > 0, _openTime, AveragePrice, f.Time, f.Price, closing, gross, totalComm, 0, 0, "", "", 0));
         Position = before + signed;
         if (Position == 0)
         {
             AveragePrice = 0;
             OpenSymbol = null;
             OpenPointValue = 0;
+            _openCommission = 0m;
         }
         else if (Math.Sign(Position) != Math.Sign(before))
         {
-            // dio vuelta: lo que sobra abre al precio del llenado
+            // dio vuelta: lo que sobra abre al precio del llenado y arrastra la parte proporcional de su comisión
             AveragePrice = f.Price;
             _openTime = f.Time;
             OpenSymbol = f.Symbol;
             OpenPointValue = pv;
+            _openCommission = f.Commission - exitComm;
         }
     }
 
@@ -330,16 +341,7 @@ public static class LiveStore
     {
         lock (Gate)
         {
-            try
-            {
-                if (File.Exists(RunnersPath)) return JsonSerializer.Deserialize<List<LiveRunnerInfo>>(File.ReadAllText(RunnersPath)) ?? new();
-            }
-            catch
-            {
-                // se reconstruye
-            }
-
-            return new();
+            return AtomicFile.TryReadWithBackup(RunnersPath, static txt => JsonSerializer.Deserialize<List<LiveRunnerInfo>>(txt)) ?? new();
         }
     }
 
@@ -349,15 +351,9 @@ public static class LiveStore
         lock (Gate)
         {
             var all = new Dictionary<string, LiveRunnerInfo>();
-            try
-            {
-                if (File.Exists(RunnersPath))
-                    foreach (var r in JsonSerializer.Deserialize<List<LiveRunnerInfo>>(File.ReadAllText(RunnersPath)) ?? new()) all[r.Key] = r;
-            }
-            catch
-            {
-                // archivo dañado
-            }
+            var existing = AtomicFile.TryReadWithBackup(RunnersPath, static txt => JsonSerializer.Deserialize<List<LiveRunnerInfo>>(txt));
+            if (existing != null)
+                foreach (var r in existing) all[r.Key] = r;
 
             foreach (var r in all.Values) r.Running = false;
             foreach (var r in current) all[r.Key] = r;
@@ -366,8 +362,7 @@ public static class LiveStore
                 // solo si cambió algo (se llama cada pocos segundos)
                 var json = JsonSerializer.Serialize(all.Values.ToList(), Json);
                 if (json == _lastRunnersJson && _lastRunnersPath == RunnersPath && File.Exists(RunnersPath)) return;
-                Directory.CreateDirectory(Root);
-                File.WriteAllText(RunnersPath, json);
+                AtomicFile.WriteAllText(RunnersPath, json, keepBackup: true);
                 _lastRunnersJson = json;
                 _lastRunnersPath = RunnersPath;
             }
@@ -390,10 +385,9 @@ public static class LiveStore
         {
             try
             {
-                var all = File.Exists(RunnersPath) ? JsonSerializer.Deserialize<List<LiveRunnerInfo>>(File.ReadAllText(RunnersPath)) ?? new() : new();
+                var all = AtomicFile.TryReadWithBackup(RunnersPath, static txt => JsonSerializer.Deserialize<List<LiveRunnerInfo>>(txt)) ?? new();
                 all.RemoveAll(r => r.Key == key);
-                Directory.CreateDirectory(Root);
-                File.WriteAllText(RunnersPath, JsonSerializer.Serialize(all, Json));
+                AtomicFile.WriteAllText(RunnersPath, JsonSerializer.Serialize(all, Json), keepBackup: true);
                 _lastRunnersJson = null;
                 if (deleteFills && File.Exists(LedgerPath(key))) File.Delete(LedgerPath(key));
             }
@@ -411,11 +405,11 @@ public static class LiveStore
         {
             try
             {
-                var all = File.Exists(RunnersPath) ? JsonSerializer.Deserialize<List<LiveRunnerInfo>>(File.ReadAllText(RunnersPath)) ?? new() : new();
+                var all = AtomicFile.TryReadWithBackup(RunnersPath, static txt => JsonSerializer.Deserialize<List<LiveRunnerInfo>>(txt)) ?? new();
                 var info = all.FirstOrDefault(r => r.Key == key);
                 if (info == null) return;
                 change(info);
-                File.WriteAllText(RunnersPath, JsonSerializer.Serialize(all, Json));
+                AtomicFile.WriteAllText(RunnersPath, JsonSerializer.Serialize(all, Json), keepBackup: true);
                 _lastRunnersJson = null;
             }
             catch
@@ -430,16 +424,7 @@ public static class LiveStore
     {
         lock (Gate)
         {
-            try
-            {
-                if (File.Exists(PortfoliosPath)) return JsonSerializer.Deserialize<List<LivePortfolioDef>>(File.ReadAllText(PortfoliosPath)) ?? new();
-            }
-            catch
-            {
-                // dañado: se arma de nuevo
-            }
-
-            return new();
+            return AtomicFile.TryReadWithBackup(PortfoliosPath, static txt => JsonSerializer.Deserialize<List<LivePortfolioDef>>(txt)) ?? new();
         }
     }
 
@@ -449,8 +434,7 @@ public static class LiveStore
         {
             try
             {
-                Directory.CreateDirectory(Root);
-                File.WriteAllText(PortfoliosPath, JsonSerializer.Serialize(list, Json));
+                AtomicFile.WriteAllText(PortfoliosPath, JsonSerializer.Serialize(list, Json), keepBackup: true);
             }
             catch
             {
@@ -480,8 +464,7 @@ public static class LiveStore
     {
         lock (Gate)
         {
-            Directory.CreateDirectory(Root);
-            File.WriteAllText(ProposalsPath, JsonSerializer.Serialize(list.OrderByDescending(p => p.CreatedUtc).Take(100).ToList(), Json));
+            AtomicFile.WriteAllText(ProposalsPath, JsonSerializer.Serialize(list.OrderByDescending(p => p.CreatedUtc).Take(100).ToList(), Json));
         }
     }
 

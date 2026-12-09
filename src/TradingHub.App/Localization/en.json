@@ -6017,5 +6017,7 @@
  "Mapa de calor: intervalo de muestreo actualizado": "Heatmap: sampling interval updated",
  "Mapa de calor: niveles de profundidad por lado actualizados": "Heatmap: depth levels per side updated",
  "Mapa de calor: intervalo de compactación actualizado": "Heatmap: compaction interval updated",
- "Mapa de calor: presupuesto de memoria por instrumento actualizado": "Heatmap: memory budget per instrument updated"
+ "Mapa de calor: presupuesto de memoria por instrumento actualizado": "Heatmap: memory budget per instrument updated",
+ "Centro fijo": "Center locked",
+ "▲ Fijar centro": "▲ Lock center"
 }

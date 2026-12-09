@@ -91,6 +91,186 @@ internal static partial class Workspace
 
     private static readonly JsonSerializer Serializer = JsonSerializer.Create(Settings);
 
+    private static bool IsCollectibleType(Type type)
+    {
+        if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(type.Assembly) is { IsCollectible: true })
+            return true;
+        if (type.HasElementType && type.GetElementType() is { } elem && IsCollectibleType(elem))
+            return true;
+        if (type.IsGenericType)
+        {
+            foreach (var arg in type.GetGenericArguments())
+                if (IsCollectibleType(arg)) return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsEditableIndicatorProperty(Type ownerType, PropertyInfo pi)
+    {
+        if (!pi.CanRead || pi.GetIndexParameters().Length > 0) return false;
+        if (!pi.CanWrite && !typeof(Indicator).IsAssignableFrom(pi.PropertyType)) return false;
+        if (pi.GetCustomAttribute<JsonIgnoreAttribute>() != null) return false;
+        if (pi.GetCustomAttribute<BrowsableAttribute>() is { Browsable: false } && pi.GetCustomAttribute<KeepSettingAttribute>() == null) return false;
+        if (typeof(Indicator).IsAssignableFrom(ownerType) && pi.DeclaringType == typeof(Indicator) && pi.Name != nameof(Indicator.IsVisible)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Serializa un objeto de un AssemblyLoadContext coleccionable sin entregar su Type a Newtonsoft.Json
+    /// (evita que los cachés estáticos internos JsonTypeReflector/TypeDescriptor anclen el ALC para siempre).
+    /// </summary>
+    private static JObject SaveCollectibleObject(object target, HashSet<object>? visited = null, int depth = 0)
+    {
+        var obj = new JObject();
+        if (depth > 16) return obj;
+        visited ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var type = target.GetType();
+        if (!type.IsValueType && !visited.Add(target)) return obj;
+        try
+        {
+            foreach (var pi in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (!IsEditableIndicatorProperty(type, pi)) continue;
+                try
+                {
+                    var val = pi.GetValue(target);
+                    if (val == null) continue;
+                    var tok = SaveCollectibleToken(val, visited, depth + 1);
+                    if (tok != null) obj[pi.Name] = tok;
+                }
+                catch
+                {
+                    // ignorar propiedad no serializable
+                }
+            }
+        }
+        finally
+        {
+            if (!type.IsValueType) visited.Remove(target);
+        }
+
+        return obj;
+    }
+
+    private static JToken? SaveCollectibleToken(object val, HashSet<object> visited, int depth)
+    {
+        if (depth > 16) return null;
+        var valType = val.GetType();
+        if (!IsCollectibleType(valType))
+            return JToken.FromObject(val, Serializer);
+        if (valType.IsEnum)
+            return new JValue(val.ToString());
+        if (val is System.Collections.IDictionary)
+            return null; // evitar anclar diccionarios genéricos de tipos coleccionables en Newtonsoft
+        if (val is System.Collections.IEnumerable seq)
+        {
+            var arr = new JArray();
+            foreach (var item in seq)
+            {
+                if (item == null) { arr.Add(JValue.CreateNull()); continue; }
+                var t = SaveCollectibleToken(item, visited, depth + 1);
+                if (t != null) arr.Add(t);
+            }
+
+            return arr;
+        }
+
+        return SaveCollectibleObject(val, visited, depth + 1);
+    }
+
+    private static object? LoadCollectibleToken(Type pt, JToken token, int depth)
+    {
+        if (depth > 16) return null;
+        pt = Nullable.GetUnderlyingType(pt) ?? pt;
+        if (!IsCollectibleType(pt))
+            return token.ToObject(pt, Serializer);
+        if (pt.IsEnum)
+        {
+            if (token.Type == JTokenType.String && Enum.TryParse(pt, token.Value<string>(), ignoreCase: true, out var parsed))
+                return parsed;
+            if (token.Type == JTokenType.Integer)
+                return Enum.ToObject(pt, token.Value<long>());
+            return null;
+        }
+
+        if (pt.IsArray && token is JArray jarr && pt.GetElementType() is { } elemType)
+        {
+            var arr = Array.CreateInstance(elemType, jarr.Count);
+            for (int i = 0; i < jarr.Count; i++)
+            {
+                var elem = LoadCollectibleToken(elemType, jarr[i], depth + 1);
+                if (elem != null) arr.SetValue(elem, i);
+            }
+
+            return arr;
+        }
+
+        if (token is JObject childObj && !typeof(System.Collections.IEnumerable).IsAssignableFrom(pt))
+        {
+            var inst = Activator.CreateInstance(pt);
+            if (inst != null) LoadCollectibleObject(inst, childObj, depth + 1);
+            return inst;
+        }
+
+        return null;
+    }
+
+    private static void LoadCollectibleObject(object target, JObject props, int depth = 0)
+    {
+        if (depth > 16) return;
+        var type = target.GetType();
+        foreach (var pi in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!IsEditableIndicatorProperty(type, pi)) continue;
+            if (!props.TryGetValue(pi.Name, StringComparison.Ordinal, out var token) || token.Type == JTokenType.Null) continue;
+            try
+            {
+                var pt = Nullable.GetUnderlyingType(pi.PropertyType) ?? pi.PropertyType;
+                if (!pi.CanWrite)
+                {
+                    if (token is JObject childObj && pi.GetValue(target) is { } existing)
+                    {
+                        if (IsCollectibleType(existing.GetType())) LoadCollectibleObject(existing, childObj, depth + 1);
+                        else
+                        {
+                            using var r = childObj.CreateReader();
+                            Serializer.Populate(r, existing);
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (IsCollectibleType(pt))
+                {
+                    if (token is JObject childObj && !pt.IsEnum && !pt.IsArray && !typeof(System.Collections.IEnumerable).IsAssignableFrom(pt))
+                    {
+                        var existing = pi.GetValue(target) ?? Activator.CreateInstance(pt);
+                        if (existing != null)
+                        {
+                            LoadCollectibleObject(existing, childObj, depth + 1);
+                            pi.SetValue(target, existing);
+                        }
+                    }
+                    else
+                    {
+                        var loaded = LoadCollectibleToken(pt, token, depth + 1);
+                        if (loaded != null) pi.SetValue(target, loaded);
+                    }
+                }
+                else
+                {
+                    pi.SetValue(target, token.ToObject(pi.PropertyType, Serializer));
+                }
+            }
+            catch
+            {
+                // propiedad incompatible o renombrada en el script
+            }
+        }
+    }
+
     /// <summary>Solo serializa propiedades editables (públicas, con set, visibles en el editor).</summary>
     private sealed class EditableContractResolver : DefaultContractResolver
     {
@@ -121,7 +301,7 @@ internal static partial class Workspace
 
     public static JObject SaveIndicator(Indicator ind, out List<JObject> series)
     {
-        var props = JObject.FromObject(ind, Serializer);
+        var props = IsCollectibleType(ind.GetType()) ? SaveCollectibleObject(ind) : JObject.FromObject(ind, Serializer);
         series = new List<JObject>();
         foreach (var s in ind.DataSeries)
         {
@@ -161,8 +341,15 @@ internal static partial class Workspace
     {
         try
         {
-            using var reader = props.CreateReader();
-            Serializer.Populate(reader, ind);
+            if (IsCollectibleType(ind.GetType()))
+            {
+                LoadCollectibleObject(ind, props);
+            }
+            else
+            {
+                using var reader = props.CreateReader();
+                Serializer.Populate(reader, ind);
+            }
         }
         catch (Exception ex)
         {
@@ -317,8 +504,7 @@ internal static partial class Workspace
                 });
             }
 
-            Directory.CreateDirectory(AppPaths.Root);
-            File.WriteAllText(AppPaths.WorkspaceFile, JsonConvert.SerializeObject(dto, Formatting.Indented, Settings));
+            TradingHub.Common.AtomicFile.WriteAllText(AppPaths.WorkspaceFile, JsonConvert.SerializeObject(dto, Formatting.Indented, Settings), keepBackup: true);
             foreach (var t in w.Tabs.Where(Saveable)) SaveDrawings(t);
         }
         catch (Exception ex)
@@ -377,8 +563,7 @@ internal static partial class Workspace
 
     public static async Task<bool> RestoreAsync(TradingView w)
     {
-        if (!File.Exists(AppPaths.WorkspaceFile)) return false;
-        var dto = JsonConvert.DeserializeObject<WorkspaceDto>(File.ReadAllText(AppPaths.WorkspaceFile), Settings);
+        var dto = TradingHub.Common.AtomicFile.TryReadWithBackup(AppPaths.WorkspaceFile, static json => JsonConvert.DeserializeObject<WorkspaceDto>(json, Settings));
         if (dto == null) return false;
         var pages = dto.Pages;
         int activePage = dto.ActivePage;
@@ -442,8 +627,7 @@ internal static partial class Workspace
         if (t.Model == null) return;
         try
         {
-            Directory.CreateDirectory(AppPaths.Drawings);
-            File.WriteAllText(DrawingsFile(t), System.Text.Json.JsonSerializer.Serialize(t.Model.Drawings));
+            TradingHub.Common.AtomicFile.WriteAllText(DrawingsFile(t), System.Text.Json.JsonSerializer.Serialize(t.Model.Drawings), keepBackup: true);
         }
         catch (Exception ex)
         {
@@ -457,16 +641,8 @@ internal static partial class Workspace
         var f = DrawingsFile(t);
         if (!Shared.TryGetValue(f, out var list))
         {
-            list = new List<ChartDrawing>();
-            try
-            {
-                if (File.Exists(f)) list = System.Text.Json.JsonSerializer.Deserialize<List<ChartDrawing>>(File.ReadAllText(f)) ?? list;
-            }
-            catch (Exception ex)
-            {
-                CrashLog.Write(ex);
-            }
-
+            list = TradingHub.Common.AtomicFile.TryReadWithBackup(f, static json => System.Text.Json.JsonSerializer.Deserialize<List<ChartDrawing>>(json))
+                   ?? new List<ChartDrawing>();
             Shared[f] = list;
         }
 

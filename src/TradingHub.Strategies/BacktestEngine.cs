@@ -22,6 +22,7 @@ public sealed class BacktestEngine : IStrategyHost
     private readonly bool _crypto;
     private readonly BarSeries _bars = new();
     private readonly List<StrategyOrder> _orders = new();
+    private readonly List<StrategyOrder> _orderScratch = new(8);
     private readonly List<ClosedTrade> _trades = new();
     private readonly List<EquityPoint> _equity = new();
     private readonly List<string> _log = new();
@@ -38,7 +39,9 @@ public sealed class BacktestEngine : IStrategyHost
     private int _entryBar, _tradeNumber;
     private double? _entryTrend, _entryVolatility, _entryVolatilityRank;
     private int? _entryDirection;
-    private decimal _mae, _mfe, _highWater, _lowWater, _peak;
+    private decimal _mae, _mfe, _peak;
+    private long _minExcTicks, _maxExcTicks, _highWaterTicks, _lowWaterTicks;
+    private bool _hasExcTicks;
     private StrategyOrder? _sl, _tp;
     private long _barsInMarket;
     private DateOnly _sessionDay;
@@ -54,7 +57,7 @@ public sealed class BacktestEngine : IStrategyHost
         _tz = settings.TimeZoneId != null && TimeZoneInfo.TryFindSystemTimeZoneById(settings.TimeZoneId, out var z) ? z : TimeZoneInfo.Utc;
         _session = new SessionSettings { TimeZone = _tz, Start = settings.SessionStart };
         _pointValue = _inst.PointValue <= 0 ? 1 : _inst.PointValue;
-        _crypto = _inst.FeedId.StartsWith("binance", StringComparison.Ordinal) || _inst.FeedId.StartsWith("bybit", StringComparison.Ordinal);
+        _crypto = _inst.Is24x7;
         _peak = settings.InitialCapital;
     }
 
@@ -195,13 +198,15 @@ public sealed class BacktestEngine : IStrategyHost
     {
         long slip = _s.SlippageTicks;
         bool touch = _s.LimitFill == LimitFillMode.Touch;
-        var snapshot = _orders.ToArray();
-        foreach (var o in snapshot)
+        _orderScratch.Clear();
+        for (int k = 0; k < _orders.Count; k++) _orderScratch.Add(_orders[k]);
+        for (int k = 0; k < _orderScratch.Count; k++)
         {
+            var o = _orderScratch[k];
             if (!o.IsActive || o.SubmittedAt >= i) continue;
             long fill;
             bool buy = o.Side == OrderSide.Buy;
-            long level = _inst.ToTicks(o.Price);
+            long level = o.PriceTicks;
             switch (o.Type)
             {
                 case StrategyOrderType.Market:
@@ -237,10 +242,13 @@ public sealed class BacktestEngine : IStrategyHost
         o.FillTime = time;
         _orders.Remove(o);
 
-        // OCO: se cancela el par del stop/target
+        // OCO: se cancela el par del stop/target sin asignar colecciones LINQ
         if (o.OcoGroup != null)
         {
-            foreach (var other in _orders.Where(x => x.OcoGroup == o.OcoGroup).ToList()) Cancel(other);
+            for (int k = _orders.Count - 1; k >= 0; k--)
+            {
+                if (_orders[k].OcoGroup == o.OcoGroup) Cancel(_orders[k]);
+            }
         }
 
         decimal commission = qty * _s.CommissionPerUnit + Math.Abs(qty * price * _pointValue) * _s.CommissionPercent / 100m;
@@ -248,13 +256,15 @@ public sealed class BacktestEngine : IStrategyHost
         decimal signed = o.Side == OrderSide.Buy ? qty : -qty;
         if (_pos == 0 || Math.Sign(_pos) == Math.Sign(signed))
         {
-            if (_pos == 0) OpenTrade(o.Name, time, price);
+            if (_pos == 0) OpenTrade(o.Name, time, fillTicks);
+            else FlushExcursion();
             _avg = (_avg * Math.Abs(_pos) + price * qty) / (Math.Abs(_pos) + qty);
             _pos += signed;
             _commissionOpen += commission;
         }
         else
         {
+            FlushExcursion();
             decimal closeQty = Math.Min(qty, Math.Abs(_pos));
             int dir = Math.Sign(_pos);
             decimal pnl = (price - _avg) * closeQty * dir * _pointValue;
@@ -276,12 +286,13 @@ public sealed class BacktestEngine : IStrategyHost
             {
                 _avg = 0;
                 _commissionOpen = 0;
+                _hasExcTicks = false;
             }
 
             if (rest > 0)
             {
                 // da vuelta la posición
-                OpenTrade(o.Name, time, price);
+                OpenTrade(o.Name, time, fillTicks);
                 _avg = price;
                 _pos = o.Side == OrderSide.Buy ? rest : -rest;
                 _commissionOpen = commission * rest / qty;
@@ -297,41 +308,66 @@ public sealed class BacktestEngine : IStrategyHost
         }
     }
 
-    private void OpenTrade(string name, DateTime time, decimal price)
+    private void OpenTrade(string name, DateTime time, long fillTicks)
     {
         _entryTime = time;
         _entryName = name;
         _entryBar = _bars.Count;
         _mae = _mfe = 0;
-        _highWater = _lowWater = price;
+        _highWaterTicks = _lowWaterTicks = fillTicks;
+        _minExcTicks = long.MaxValue;
+        _maxExcTicks = long.MinValue;
+        _hasExcTicks = false;
         // el contexto que vio la estrategia al entrar (el mismo que usa su filtro de contexto)
         var context = _strategy.Context;
         (_entryTrend, _entryVolatility, _entryVolatilityRank, _entryDirection) = (context.Trend, context.Volatility, context.VolatilityRank, context.Direction);
     }
 
+    private void FlushExcursion()
+    {
+        if (!_hasExcTicks || _pos == 0) return;
+        int dir = Math.Sign(_pos);
+        decimal excMin = (_inst.FromTicks(_minExcTicks) - _avg) * dir;
+        decimal excMax = (_inst.FromTicks(_maxExcTicks) - _avg) * dir;
+        decimal hi = Math.Max(excMin, excMax);
+        decimal lo = Math.Min(excMin, excMax);
+        if (hi > _mfe) _mfe = hi;
+        if (lo < _mae) _mae = lo;
+        _minExcTicks = long.MaxValue;
+        _maxExcTicks = long.MinValue;
+        _hasExcTicks = false;
+    }
+
     private void TrackExcursion(long p)
     {
-        decimal price = _inst.FromTicks(p);
-        decimal exc = (price - _avg) * Math.Sign(_pos);
-        if (exc > _mfe) _mfe = exc;
-        if (exc < _mae) _mae = exc;
-        if (_strategy.TrailingStopTicks <= 0) return;
+        if (p > _maxExcTicks) _maxExcTicks = p;
+        if (p < _minExcTicks) _minExcTicks = p;
+        _hasExcTicks = true;
+        int trail = _strategy.TrailingStopTicks;
+        if (trail <= 0) return;
 
-        // trailing stop: acompaña al precio a favor
-        decimal dist = _strategy.TrailingStopTicks * _inst.TickSize;
+        // trailing stop en ticks enteros: cero conversiones decimal por tick mientras no haya nuevo extremo
         if (_pos > 0)
         {
-            if (price <= _highWater) return;
-            _highWater = price;
-            decimal stop = _inst.RoundPrice(price - dist);
-            if (_sl is { IsActive: true } && stop > _sl.Price) _sl.Price = stop;
+            if (p <= _highWaterTicks) return;
+            _highWaterTicks = p;
+            long stopTicks = p - trail;
+            if (_sl is { IsActive: true } && stopTicks > _sl.PriceTicks)
+            {
+                _sl.PriceTicks = stopTicks;
+                _sl.Price = _inst.FromTicks(stopTicks);
+            }
         }
         else
         {
-            if (price >= _lowWater) return;
-            _lowWater = price;
-            decimal stop = _inst.RoundPrice(price + dist);
-            if (_sl is { IsActive: true } && stop < _sl.Price) _sl.Price = stop;
+            if (p >= _lowWaterTicks) return;
+            _lowWaterTicks = p;
+            long stopTicks = p + trail;
+            if (_sl is { IsActive: true } && stopTicks < _sl.PriceTicks)
+            {
+                _sl.PriceTicks = stopTicks;
+                _sl.Price = _inst.FromTicks(stopTicks);
+            }
         }
     }
 
@@ -370,6 +406,7 @@ public sealed class BacktestEngine : IStrategyHost
             Type = type,
             Quantity = qty,
             Price = price,
+            PriceTicks = type == StrategyOrderType.Market ? 0 : _inst.ToTicks(price),
             Name = name,
             Time = Time,
             SubmittedAt = _submitIndex,
@@ -414,7 +451,11 @@ public sealed class BacktestEngine : IStrategyHost
 
     public void Modify(StrategyOrder order, decimal price)
     {
-        if (order.IsActive && order.Type != StrategyOrderType.Market && price > 0) order.Price = price;
+        if (order.IsActive && order.Type != StrategyOrderType.Market && price > 0)
+        {
+            order.Price = price;
+            order.PriceTicks = _inst.ToTicks(price);
+        }
     }
 
     public void Log(string message)

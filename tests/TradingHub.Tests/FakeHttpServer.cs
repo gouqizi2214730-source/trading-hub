@@ -10,25 +10,26 @@ namespace TradingHub.Tests;
 /// </summary>
 internal sealed class FakeHttpServer : IDisposable
 {
-    private readonly HttpListener _listener = new();
+    private readonly HttpListener _listener;
     private readonly CancellationTokenSource _cts = new();
 
     public FakeHttpServer()
     {
-        var rnd = new Random();
         for (int i = 0; ; i++)
         {
-            int port = rnd.Next(45000, 60000);
+            int port = Random.Shared.Next(45000, 60000);
+            var l = new HttpListener();
             try
             {
-                _listener.Prefixes.Clear();
-                _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-                _listener.Start();
+                l.Prefixes.Add($"http://127.0.0.1:{port}/");
+                l.Start();
+                _listener = l;
                 Port = port;
                 break;
             }
             catch (HttpListenerException) when (i < 20)
             {
+                try { ((IDisposable)l).Dispose(); } catch { }
             }
         }
 

@@ -90,8 +90,14 @@ public sealed record BracketDrag(Order? Entry, BracketRole Role, PendingBracket?
 public sealed record BracketHandle(SKRect Rect, BracketDrag Drag, bool IsButton);
 
 /// <summary>Dibuja un gráfico completo sobre un SKCanvas (sin depender de la UI).</summary>
-public sealed class ChartRenderer
+public sealed partial class ChartRenderer : IDisposable
 {
+    private static readonly SKPathEffect? Dash3x3 = RenderContext.GetCachedDash(new[] { 3f, 3f });
+    private static readonly SKPathEffect? Dash4x3 = RenderContext.GetCachedDash(new[] { 4f, 3f });
+    private static readonly SKPathEffect? Dash4x4 = RenderContext.GetCachedDash(new[] { 4f, 4f });
+    private static readonly SKPathEffect? Dash6x4 = RenderContext.GetCachedDash(new[] { 6f, 4f });
+    private static readonly SKPathEffect? Dash2x3 = RenderContext.GetCachedDash(new[] { 2f, 3f });
+
     private readonly FootprintRenderer _footprint = new();
     private readonly LiquidityHeatmapRenderer _heatmap = new();
     private readonly CandleRenderer _candles = new();
@@ -99,13 +105,34 @@ public sealed class ChartRenderer
     private readonly SKPaint _fill = new() { IsAntialias = false, Style = SKPaintStyle.Fill };
     private readonly SKPaint _stroke = new() { IsAntialias = false, Style = SKPaintStyle.Stroke, StrokeWidth = 1 };
     private readonly SKPaint _text = new() { IsAntialias = true };
+    private RenderContext? _pooledCtx;
 
     private SKPicture? _staticPicture;
     private StaticCacheKey _staticKey;
+    private List<(float X, string Text, bool Major)> _cachedTimeTicks = new();
+    private bool _disposed;
     public long StaticCacheHits { get; private set; }
     public long StaticCacheMisses { get; private set; }
 
     public void InvalidateCache() { _staticPicture?.Dispose(); _staticPicture = null; _staticKey = default; }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _staticPicture?.Dispose();
+        _staticPicture = null;
+        _pooledCtx?.Dispose();
+        _pooledCtx = null;
+        _footprint.Dispose();
+        _heatmap.Dispose();
+        _candles.Dispose();
+        _series.Dispose();
+        _stroke.PathEffect = null;
+        _fill.Dispose();
+        _stroke.Dispose();
+        _text.Dispose();
+    }
 
     private readonly record struct StaticCacheKey(
         int WidthBits, int HeightBits, long StaticVersion, int SeriesCount, int TradesCount, long TradesGen,
@@ -119,13 +146,21 @@ public sealed class ChartRenderer
         var last = series.Count > 0 ? series[^1] : null;
         var hc = new HashCode();
         hc.Add(model.Settings.Style); hc.Add(model.Settings.PriceStep); hc.Add(model.Settings.ShowGrid);
-        hc.Add(model.Settings.ShowLiquidityHeatmap); hc.Add(model.Settings.ShowSessionLines);
+        hc.Add(model.Settings.ShowLiquidityHeatmap); hc.Add(model.Settings.HeatmapOpacity); hc.Add(model.Settings.ShowSessionLines);
         hc.Add(model.Settings.ShowLastPriceLine); hc.Add(model.Settings.ShowTradeMarks);
         hc.Add(model.Settings.TimeZoneId); hc.Add(model.Settings.BlindReplay);
         hc.Add(model.Theme.BackgroundTop); hc.Add(model.Theme.BackgroundBottom);
         hc.Add(model.Theme.UpCandle); hc.Add(model.Theme.DownCandle);
-        hc.Add(model.Data.Liquidity.Count); hc.Add(model.Indicators.Count);
-        for (int i = 0; i < model.Indicators.Count; i++) { var s = model.Indicators[i]; hc.Add(s.Visible); hc.Add(s.NeedsRecalc); hc.Add(s.Error); }
+        hc.Add((model.Settings.ShowLiquidityHeatmap || model.Indicators.Count > 0) ? model.Data.Liquidity.Generation : 0L);
+        hc.Add(model.CaptureDrawnLinesOnce);
+        hc.Add(model.Indicators.Count);
+        bool trackTrades = false;
+        for (int i = 0; i < model.Indicators.Count; i++)
+        {
+            var s = model.Indicators[i];
+            hc.Add(s.Visible); hc.Add(s.NeedsRecalc); hc.Add(s.Error);
+            if (s.Visible && (s.WantsTrades || s.WantsCumulative)) trackTrades = true;
+        }
         hc.Add(model.SubPanels.Count);
         for (int i = 0; i < layout.Panels.Count; i++) { var p = layout.Panels[i]; hc.Add(p.Rect.Top); hc.Add(p.Rect.Bottom); hc.Add(p.Top); hc.Add(p.Bottom); }
         hc.Add(model.Strategies.Count);
@@ -133,7 +168,7 @@ public sealed class ChartRenderer
         hc.Add(model.TradeMarks.Count); hc.Add(model.TradeLinks.Count);
         return new StaticCacheKey(
             BitConverter.SingleToInt32Bits(width), BitConverter.SingleToInt32Bits(height), model.StaticVersion,
-            series.Count, model.Data.Trades.Count, model.Data.Trades.Generation, series.PriceStep,
+            series.Count, trackTrades ? model.Data.Trades.Count : 0, model.Data.Trades.Generation, series.PriceStep,
             last?.Time.Ticks ?? 0, last?.CloseTicks ?? 0, last?.HighTicks ?? 0, last?.LowTicks ?? 0,
             last?.Volume ?? 0m, last?.Delta ?? 0m, layout.FirstVisible, layout.LastVisible,
             BitConverter.DoubleToInt64Bits(layout.BarWidth), BitConverter.DoubleToInt64Bits(layout.ScrollBars),
@@ -143,34 +178,39 @@ public sealed class ChartRenderer
     public ChartLayout Render(SKCanvas canvas, ChartModel model, float width, float height, ChartRenderState? state = null)
     {
         state ??= new ChartRenderState();
+        var layout = ComputeLayout(model, width, height);
+        if (_disposed) return layout;
         _inkVictims = state.InkVictims;
         _measure = state.Measure;
         state.Legend.Clear();
         state.GoLatestButton = null;
         state.FocusTradeClose = null;
         var t = model.Theme;
-        var layout = ComputeLayout(model, width, height);
         model.LastLayout = layout;
         model.ChartInfo.Region = new Rectangle(0, 0, (int)width, (int)height);
 
-        var timeTicks = ComputeTimeTicks(model, layout);
         var key = BuildStaticKey(model, layout, width, height);
+        List<(float X, string Text, bool Major)> timeTicks;
 
         if (_staticPicture != null && key == _staticKey)
         {
             StaticCacheHits++;
+            timeTicks = _cachedTimeTicks;
             canvas.DrawPicture(_staticPicture);
         }
         else
         {
             StaticCacheMisses++;
+            model.StaticRenderVersion++;
+            timeTicks = ComputeTimeTicks(model, layout);
+            _cachedTimeTicks = timeTicks;
             _staticPicture?.Dispose();
             using var recorder = new SKPictureRecorder();
             var sc = recorder.BeginRecording(new SKRect(0, 0, width, height));
 
-            using (var bg = new SKPaint())
+            using (var bgShader = SKShader.CreateLinearGradient(new SKPoint(0, 0), new SKPoint(0, height), new[] { t.BackgroundTop, t.BackgroundBottom }, SKShaderTileMode.Clamp))
+            using (var bg = new SKPaint { Shader = bgShader })
             {
-                bg.Shader = SKShader.CreateLinearGradient(new SKPoint(0, 0), new SKPoint(0, height), new[] { t.BackgroundTop, t.BackgroundBottom }, SKShaderTileMode.Clamp);
                 sc.DrawRect(0, 0, width, height, bg);
             }
 
@@ -186,6 +226,8 @@ public sealed class ChartRenderer
 
                 DrawCustomRenders(sc, model, layout, panel, width, height, above: true);
             }
+
+            model.CaptureDrawnLinesOnce = false;
 
             _stroke.Color = t.PanelSeparator;
             _stroke.StrokeWidth = 1;
@@ -216,7 +258,7 @@ public sealed class ChartRenderer
         if (state.ZoomBox is { } zb)
         {
             using var zf = new SKPaint { Color = model.Theme.Crosshair.WithAlpha(40), Style = SKPaintStyle.Fill };
-            using var zs = new SKPaint { Color = model.Theme.Crosshair, Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true, PathEffect = SKPathEffect.CreateDash(new[] { 4f, 3f }, 0) };
+            using var zs = new SKPaint { Color = model.Theme.Crosshair, Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = true, PathEffect = Dash4x3 };
             canvas.DrawRect(zb, zf);
             canvas.DrawRect(zb, zs);
         }
@@ -401,7 +443,7 @@ public sealed class ChartRenderer
             var last = model.Series[^1];
             float y = MathF.Floor(main.Y(model.Series.TicksToPrice(last.CloseTicks))) + 0.5f;
             _stroke.Color = model.Theme.LastPriceLine;
-            _stroke.PathEffect = SKPathEffect.CreateDash(new[] { 3f, 3f }, 0);
+            _stroke.PathEffect = Dash3x3;
             canvas.DrawLine(main.Rect.Left, y, main.Rect.Right, y, _stroke);
             _stroke.PathEffect = null;
         }
@@ -498,8 +540,23 @@ public sealed class ChartRenderer
         DrawCustomRendersCore(canvas, model, layout, panel, slots, above);
     }
 
+    private static bool NeedsDrawnLineCapture(ChartModel model)
+    {
+        if (!model.LazyDrawnLineCapture || model.HighlightedLine != null || model.CaptureDrawnLinesOnce) return true;
+        for (int i = 0; i < model.Alerts.Count; i++)
+        {
+            var a = model.Alerts[i];
+            if (!a.Active) continue;
+            if (a.Left.Line != null || a.Right.Line != null || a.Lower?.Line != null) return true;
+        }
+
+        return false;
+    }
+
     private void DrawCustomRendersCore(SKCanvas canvas, ChartModel model, ChartLayout layout, PanelLayout panel, IList<IndicatorSlot> slots, bool above)
     {
+        bool captureEnabled = panel.IsPrice && NeedsDrawnLineCapture(model);
+        var fullRect = new Rectangle(0, 0, (int)layout.Bounds.Width, (int)layout.Bounds.Height);
         foreach (var slot in slots)
         {
             var ind = slot.Indicator;
@@ -509,6 +566,7 @@ public sealed class ChartRenderer
                 {
                     slot.DrawnLines = Array.Empty<DrawnLine>();
                     slot.DrawnGeneration++;
+                    slot.CapturedStaticVersion = -1;
                 }
 
                 continue;
@@ -520,9 +578,11 @@ public sealed class ChartRenderer
 
             canvas.Save();
             canvas.ClipRect(new SKRect(panel.Rect.Left, panel.Rect.Top, layout.PriceAxis.Right, panel.Rect.Bottom));
-            var ctx = new RenderContext(canvas, new Rectangle(0, 0, (int)layout.Bounds.Width, (int)layout.Bounds.Height));
-            // en el gráfico de precio se anota cada línea que dibuja: así cualquier línea de cualquier indicador se alerta
-            var capture = panel.IsPrice ? new DrawnLineCapture(model, layout, panel) : null;
+            if (_pooledCtx == null) _pooledCtx = new RenderContext(canvas, fullRect);
+            else _pooledCtx.Reset(canvas, fullRect);
+            var ctx = _pooledCtx;
+            // captura bajo demanda: solo corre si hay alertas activas sobre líneas dibujadas o menú contextual/resaltado
+            var capture = captureEnabled ? new DrawnLineCapture(model, layout, panel) : null;
             if (capture != null)
             {
                 ctx.LineRecorder = capture.Line;
@@ -532,10 +592,9 @@ public sealed class ChartRenderer
 
             try
             {
-                foreach (var l in new[] { DrawingLayouts.Historical, DrawingLayouts.LatestBar, DrawingLayouts.Final })
-                {
-                    if ((ind.SubscribedLayouts & l) != 0) ind.HostRender(ctx, l);
-                }
+                if ((ind.SubscribedLayouts & DrawingLayouts.Historical) != 0) ind.HostRender(ctx, DrawingLayouts.Historical);
+                if ((ind.SubscribedLayouts & DrawingLayouts.LatestBar) != 0) ind.HostRender(ctx, DrawingLayouts.LatestBar);
+                if ((ind.SubscribedLayouts & DrawingLayouts.Final) != 0) ind.HostRender(ctx, DrawingLayouts.Final);
 
                 ctx.ResetClip();
             }
@@ -546,6 +605,8 @@ public sealed class ChartRenderer
             }
             finally
             {
+                ctx.LineRecorder = null;
+                ctx.TextRecorder = null;
                 panel.YRecorder = null;
             }
 
@@ -562,6 +623,7 @@ public sealed class ChartRenderer
                 }
 
                 slot.DrawnGeneration++;
+                slot.CapturedStaticVersion = model.StaticRenderVersion;
             }
 
             canvas.Restore();
@@ -572,7 +634,7 @@ public sealed class ChartRenderer
     {
         var series = model.Series;
         _stroke.Color = model.Theme.NewSession;
-        _stroke.PathEffect = SKPathEffect.CreateDash(new[] { 4f, 4f }, 0);
+        _stroke.PathEffect = Dash4x4;
         for (int i = Math.Max(1, layout.FirstVisible); i <= layout.LastVisible; i++)
         {
             if (!series.Session.IsNewSession(series[i - 1].Time, series[i].Time)) continue;
@@ -788,7 +850,7 @@ public sealed class ChartRenderer
         // MAE / MFE: el extremo en contra y el extremo a favor
         decimal adverse = f.IsLong ? lo : hi, favorable = f.IsLong ? hi : lo;
         _stroke.StrokeWidth = 1.2f;
-        _stroke.PathEffect = SKPathEffect.CreateDash(new[] { 3f, 3f }, 0);
+        _stroke.PathEffect = Dash3x3;
         var font = RenderContext.GetFont(t.FontFamily, 10f, true, false);
         float yAdverse = main.Y(adverse), yFavorable = main.Y(favorable);
         void Level(float y, float labelY, SKColor color, string label)
@@ -843,7 +905,7 @@ public sealed class ChartRenderer
         float w = RenderContext.MeasureWidth(labelFont, f.Label) + 14 + closeW;
         float ly = Math.Max(plot.Top + 4, Math.Min(main.Y(hi), Math.Min(yEntry, yExit)) - 26);
         float lx = Math.Clamp(x0, plot.Left + 4, Math.Max(plot.Left + 4, plot.Right - w - 4));
-        var box = new SKRoundRect(new SKRect(lx, ly, lx + w, ly + 20), 5);
+        using var box = new SKRoundRect(new SKRect(lx, ly, lx + w, ly + 20), 5);
         _fill.Color = t.BackgroundBottom.WithAlpha(235);
         canvas.DrawRoundRect(box, _fill);
         _stroke.Color = win;
@@ -872,8 +934,8 @@ public sealed class ChartRenderer
         _stroke.StrokeCap = s.TradeLineStyle == TradeLineStyle.Dotted ? SKStrokeCap.Round : SKStrokeCap.Butt;
         _stroke.PathEffect = s.TradeLineStyle switch
         {
-            TradeLineStyle.Dashed => SKPathEffect.CreateDash(new[] { 4f + w * 2, 3f + w * 1.5f }, 0),
-            TradeLineStyle.Dotted => SKPathEffect.CreateDash(new[] { 0.1f, w * 2.5f + 1.5f }, 0),
+            TradeLineStyle.Dashed => RenderContext.GetCachedDash(new[] { 4f + w * 2, 3f + w * 1.5f }),
+            TradeLineStyle.Dotted => RenderContext.GetCachedDash(new[] { 0.1f, w * 2.5f + 1.5f }),
             _ => null,
         };
     }
@@ -991,8 +1053,8 @@ public sealed class ChartRenderer
 
         void Dash(int dash, float width) => _stroke.PathEffect = dash switch
         {
-            1 => SKPathEffect.CreateDash(new[] { 6f * width, 4f * width }, 0),
-            2 => SKPathEffect.CreateDash(new[] { 1.5f * width, 3f * width }, 0),
+            1 => RenderContext.GetCachedDash(new[] { 6f, 4f }, width),
+            2 => RenderContext.GetCachedDash(new[] { 1.5f, 3f }, width),
             _ => null,
         };
 
@@ -1187,7 +1249,7 @@ public sealed class ChartRenderer
             var c = ghost ? color.WithAlpha(150) : color;
             _stroke.Color = c;
             _stroke.StrokeWidth = 1;
-            _stroke.PathEffect = dashed ? SKPathEffect.CreateDash(new[] { 6f, 4f }, 0) : null;
+            _stroke.PathEffect = dashed ? Dash6x4 : null;
             canvas.DrawLine(main.Rect.Left, y, main.Rect.Right, y, _stroke);
             _stroke.PathEffect = null;
 
@@ -1790,7 +1852,7 @@ public sealed class ChartRenderer
         int bar = layout.BarAt(mx);
         float cx = bar >= 0 && bar < model.Series.Count ? layout.CenterX(bar) : mx;
         _stroke.Color = t.Crosshair;
-        _stroke.PathEffect = SKPathEffect.CreateDash(new[] { 4f, 3f }, 0);
+        _stroke.PathEffect = Dash4x3;
         canvas.DrawLine(MathF.Floor(cx) + 0.5f, layout.Plot.Top, MathF.Floor(cx) + 0.5f, layout.Plot.Bottom, _stroke);
         canvas.DrawLine(panel.Rect.Left, MathF.Floor(my) + 0.5f, panel.Rect.Right, MathF.Floor(my) + 0.5f, _stroke);
         _stroke.PathEffect = null;
@@ -1827,7 +1889,7 @@ public sealed class ChartRenderer
         if (bar >= 0 && bar < model.Series.Count && time <= model.Series[^1].Time.Add(model.Period.ApproxDuration)) x = layout.CenterX(bar);
         var font = RenderContext.GetFont(t.FontFamily, 11, true, false);
         _stroke.Color = t.Crosshair.WithAlpha((byte)(t.Crosshair.Alpha * 0.8));
-        _stroke.PathEffect = SKPathEffect.CreateDash(new[] { 2f, 3f }, 0);
+        _stroke.PathEffect = Dash2x3;
         if (x >= layout.Plot.Left && x <= layout.Plot.Right)
             canvas.DrawLine(MathF.Floor(x) + 0.5f, layout.Plot.Top, MathF.Floor(x) + 0.5f, layout.Plot.Bottom, _stroke);
         float? y = null;

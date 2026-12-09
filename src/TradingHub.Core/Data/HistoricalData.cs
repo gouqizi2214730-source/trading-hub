@@ -54,22 +54,26 @@ public static class HistoricalData
 
     public static void DeleteDays(string root, string feedId, string symbol, IEnumerable<DateOnly> days)
     {
-        foreach (var d in days)
+        lock (TickFile.SymbolGate(feedId, symbol))
         {
-            var p = TickFile.DayPath(root, feedId, symbol, d);
-            if (!File.Exists(p)) continue;
-            try
+            foreach (var d in days)
             {
-                File.Delete(p);
+                TickFile.InvalidateWriters(feedId, symbol, d);
+                var p = TickFile.DayPath(root, feedId, symbol, d);
+                if (!File.Exists(p)) continue;
+                try
+                {
+                    File.Delete(p);
+                }
+                catch (IOException)
+                {
+                    // archivo en uso por otro proceso: se ignora sin tirar excepción no observada
+                }
             }
-            catch (IOException)
-            {
-                // archivo en uso por el grabador en vivo: se trunca o se ignora sin tirar excepción no observada
-            }
-        }
 
-        var dir = Path.GetDirectoryName(TickFile.DayPath(root, feedId, symbol, DateOnly.MinValue))!;
-        if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+            var dir = Path.GetDirectoryName(TickFile.DayPath(root, feedId, symbol, DateOnly.MinValue))!;
+            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+        }
     }
 
     /// <summary>Operaciones entre dos instantes (UTC), ordenadas, leyendo día por día (de las fuentes de <see cref="HistorySources"/>).</summary>
@@ -91,20 +95,31 @@ public static class HistoricalData
     /// <param name="replace">El día bajado está completo: reemplaza lo grabado en vivo en vez de mezclarlo (no duplica).</param>
     public static void WriteDay(string root, Instrument instrument, DateOnly day, IReadOnlyList<Trade> trades, bool replace = false)
     {
-        var path = TickFile.DayPath(root, instrument.FeedId, instrument.Symbol, day);
-        var all = new List<Trade>(trades.Count);
-        if (!replace && File.Exists(path)) all.AddRange(TickFile.Read(path));
-        all.AddRange(trades);
-        all = TickFile.SortAndDedupe(all);
-        string tmp = path + ".tmp";
-        if (File.Exists(tmp)) File.Delete(tmp);
-        using (var w = new TickFile.Writer(tmp, instrument))
+        lock (TickFile.SymbolGate(instrument.FeedId, instrument.Symbol))
         {
-            foreach (var t in all)
-                if (DateOnly.FromDateTime(t.Time) == day) w.Write(t);
-        }
+            TickFile.InvalidateWriters(instrument.FeedId, instrument.Symbol, day);
+            var path = TickFile.DayPath(root, instrument.FeedId, instrument.Symbol, day);
+            var all = new List<Trade>(trades.Count);
+            if (!replace && File.Exists(path)) all.AddRange(TickFile.Read(path));
+            all.AddRange(trades);
+            all = TickFile.SortAndDedupe(all);
+            string tmp = TradingHub.Common.AtomicFile.TempPath(path);
+            try
+            {
+                using (var w = new TickFile.Writer(tmp, instrument))
+                {
+                    foreach (var t in all)
+                        if (DateOnly.FromDateTime(t.Time) == day) w.Write(t);
+                }
 
-        File.Move(tmp, path, overwrite: true);
+                File.Move(tmp, path, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+        }
     }
 }
 

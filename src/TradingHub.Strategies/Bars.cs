@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using TradingHub.Data;
 using TradingHub.Market;
 
@@ -30,7 +31,19 @@ public sealed class Bar
     public decimal PocPrice { get; internal set; }
 
     /// <summary>Volumen por precio (solo si la estrategia activa <c>UseFootprint</c>).</summary>
-    public IReadOnlyDictionary<decimal, (decimal Buy, decimal Sell)> Levels => _levels ?? Empty;
+    public IReadOnlyDictionary<decimal, (decimal Buy, decimal Sell)> Levels
+    {
+        get
+        {
+            if (_levels != null) return _levels;
+            if (_tickLevels == null || _tickLevels.Count == 0) return Empty;
+            var dict = new Dictionary<decimal, (decimal Buy, decimal Sell)>(_tickLevels.Count);
+            decimal tick = _tickSize;
+            foreach (var kv in _tickLevels) dict[kv.Key * tick] = kv.Value;
+            _levels = dict;
+            return dict;
+        }
+    }
 
     public bool IsBullish => Close > Open;
     public bool IsBearish => Close < Open;
@@ -38,6 +51,8 @@ public sealed class Bar
     public decimal Body => Math.Abs(Close - Open);
     public decimal Typical => (High + Low + Close) / 3;
 
+    internal Dictionary<long, (decimal Buy, decimal Sell)>? _tickLevels;
+    internal decimal _tickSize;
     internal Dictionary<decimal, (decimal Buy, decimal Sell)>? _levels;
     private static readonly Dictionary<decimal, (decimal, decimal)> Empty = new();
 
@@ -130,13 +145,17 @@ internal sealed class BarBuilder
         b.CloseTime = new DateTime(timeTicks, DateTimeKind.Utc);
         if (_footprint)
         {
-            b._levels ??= new Dictionary<decimal, (decimal Buy, decimal Sell)>();
-            b._levels.TryGetValue(price, out var lv);
-            lv = side == TradeSide.Buy ? (lv.Buy + volume, lv.Sell) : side == TradeSide.Sell ? (lv.Buy, lv.Sell + volume) : (lv.Buy + volume / 2, lv.Sell + volume / 2);
-            b._levels[price] = lv;
-            if (lv.Buy + lv.Sell > _pocVolume)
+            b._tickLevels ??= new Dictionary<long, (decimal Buy, decimal Sell)>(32);
+            b._tickSize = _instrument.TickSize;
+            b._levels = null; // invalida vista materializada si la barra aún está en formación
+            ref var lv = ref CollectionsMarshal.GetValueRefOrAddDefault(b._tickLevels, priceTicks, out _);
+            if (side == TradeSide.Buy) lv.Buy += volume;
+            else if (side == TradeSide.Sell) lv.Sell += volume;
+            else { decimal half = volume / 2; lv.Buy += half; lv.Sell += half; }
+            decimal tot = lv.Buy + lv.Sell;
+            if (tot > _pocVolume)
             {
-                _pocVolume = lv.Buy + lv.Sell;
+                _pocVolume = tot;
                 b.PocPrice = price;
             }
         }

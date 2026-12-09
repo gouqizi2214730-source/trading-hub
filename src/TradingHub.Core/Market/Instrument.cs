@@ -28,6 +28,30 @@ public sealed class Instrument
 
     public string Key => $"{FeedId}:{Symbol}";
 
+    /// <summary>True for 24/7 crypto venues (365-day annualization instead of 252 trading days).</summary>
+    public bool Is24x7
+    {
+        get
+        {
+            if (string.IsNullOrEmpty(FeedId)) return false;
+            return FeedId.StartsWith("binance", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("bybit", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("okx", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("coinbase", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("kraken", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("bitget", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("hyperliquid", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("deribit", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("kucoin", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("gate", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("mexc", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("bitfinex", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("bitmex", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("agregado", StringComparison.OrdinalIgnoreCase)
+                || FeedId.StartsWith("aggregate", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     public int PriceDecimals => DecimalPlaces(TickSize);
     public int VolumeDecimals => DecimalPlaces(VolumeStep);
 

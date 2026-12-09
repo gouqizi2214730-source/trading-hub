@@ -11,6 +11,7 @@ using Xunit;
 namespace TradingHub.Tests;
 
 /// <summary>Los indicadores «VP definitivo» calculan y se dibujan sin errores con varios días de operaciones.</summary>
+[Collection("StaticState")]
 public class VpUltimateTests
 {
     private static readonly Instrument Btc = new() { Symbol = "BTCUSDT", FeedId = "test", TickSize = 0.1m, VolumeStep = 0.001m };

@@ -121,15 +121,46 @@ namespace TradingHub.Indicators
             get
             {
                 if (_c.FootprintVolume > 0) return (_c.FootprintRowVolumeSum * _series.RowSize) / _c.FootprintVolume;
-                decimal pv = 0, v = 0;
-                foreach (var l in GetAllPriceLevels())
-                {
-                    pv += l.Price * l.Volume;
-                    v += l.Volume;
-                }
-
+                var (pv, _, v) = GetFootprintVwapSums();
                 return v > 0 ? pv / v : 0;
             }
+        }
+
+        /// <summary>Sumas exactas (Σ P·V, Σ P²·V, Σ V) de los niveles del footprint sin asignar PriceVolumeInfo.</summary>
+        public (decimal Pv, decimal P2v, decimal V) GetFootprintVwapSums()
+        {
+            var levels = _c.Levels;
+            if (levels.IsEmpty) return (0m, 0m, 0m);
+            decimal pv = 0m, p2v = 0m, v = 0m;
+            if (levels.IsDense)
+            {
+                for (long r = levels.MinRow; r <= levels.MaxRow; r++)
+                {
+                    ref readonly var d = ref levels.UnsafeAt(r);
+                    if (d.IsEmpty) continue;
+                    decimal vol = d.Volume;
+                    if (vol <= 0m) continue;
+                    decimal p = _series.RowPrice(r);
+                    decimal pxv = p * vol;
+                    pv += pxv;
+                    p2v += pxv * p;
+                    v += vol;
+                }
+
+                return (pv, p2v, v);
+            }
+
+            levels.ForEachUnordered((r, d) =>
+            {
+                decimal vol = d.Volume;
+                if (vol <= 0m) return;
+                decimal p = _series.RowPrice(r);
+                decimal pxv = p * vol;
+                pv += pxv;
+                p2v += pxv * p;
+                v += vol;
+            });
+            return (pv, p2v, v);
         }
 
         /// <summary>Área de valor (70%) y POC.</summary>

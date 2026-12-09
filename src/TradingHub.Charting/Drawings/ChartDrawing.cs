@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using SkiaSharp;
 using TradingHub.Data;
 using TradingHub.Rendering.Context;
@@ -134,8 +135,10 @@ public sealed class ChartDrawing
     public bool ShowDeltaProfile { get; set; }
 
     /// <summary>Cálculo sobre las operaciones (VWAP anclado y perfil): se rehace solo cuando hace falta.</summary>
+    private TradeDrawingCalc _calc = new();
+
     [System.Text.Json.Serialization.JsonIgnore]
-    public TradeDrawingCalc Calc { get; } = new();
+    public TradeDrawingCalc Calc => _calc;
 
     /// <summary>Cantidad que usa la posición: la que sale del riesgo (si hay cuenta) o la escrita.</summary>
     public decimal EffectiveQuantity(decimal volumeStep = 0)
@@ -224,6 +227,8 @@ public sealed class ChartDrawing
         c.Points = Points.ToList();
         c.Levels = Levels?.Select(l => l.Clone()).ToList();
         c.Selected = false;
+        c._calc = new TradeDrawingCalc();
+        c._hitBySeries = new ConditionalWeakTable<CandleSeries, HitGeometryState>();
         return c;
     }
 
@@ -510,10 +515,14 @@ public sealed class ChartDrawing
 
     // ------------------------------------------------------------------ dibujo
 
+    private static readonly SKPathEffect? Dash4x3 = RenderContext.GetCachedDash(new[] { 4f, 3f });
+    private static readonly SKPathEffect? Dash5x4 = RenderContext.GetCachedDash(new[] { 5f, 4f });
+    private static readonly SKPathEffect? DashDot = RenderContext.GetCachedDash(new[] { 1.5f, 3f });
+
     private SKPathEffect? Effect(float scale = 1) => EffectiveLineStyle switch
     {
-        LineStyleKind.Dashed => SKPathEffect.CreateDash(new[] { 6f * scale, 4f * scale }, 0),
-        LineStyleKind.Dotted => SKPathEffect.CreateDash(new[] { 1.5f, 3f }, 0),
+        LineStyleKind.Dashed => RenderContext.GetCachedDash(new[] { 6f, 4f }, scale),
+        LineStyleKind.Dotted => DashDot,
         _ => null,
     };
 
@@ -610,7 +619,7 @@ public sealed class ChartDrawing
 
                 canvas.DrawLine(ax, ay, bx, by, stroke);
                 canvas.DrawLine(cx, cy, dx, dy, stroke);
-                using (var mid = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1, Color = Color.WithAlpha(150), PathEffect = SKPathEffect.CreateDash(new[] { 5f, 4f }, 0) })
+                using (var mid = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1, Color = Color.WithAlpha(150), PathEffect = Dash5x4 })
                     canvas.DrawLine((ax + cx) / 2, (ay + cy) / 2, (bx + dx) / 2, (by + dy) / 2, mid);
                 if (label.Length > 0) canvas.DrawUiText(label, Math.Min(x0, x1) + 5, Math.Min(Math.Min(y0, y1), Math.Min(uy0, uy1)) - 5, labelFont, text);
                 if (IsAlert) DrawBell(canvas, bx - 14, Math.Min(by, dy) - 10, Color);
@@ -698,7 +707,7 @@ public sealed class ChartDrawing
                     float y = main.Y(price);
                     stroke.Color = lvl.ColorArgb != 0 ? new SKColor(lvl.ColorArgb) : Color;
                     text.Color = stroke.Color;
-                    stroke.PathEffect = lvl.Value is 0 or 1 ? Effect() : SKPathEffect.CreateDash(new[] { 4f, 3f }, 0);
+                    stroke.PathEffect = lvl.Value is 0 or 1 ? Effect() : Dash4x3;
                     canvas.DrawLine(left, y, right, y, stroke);
                     string l = lvl.Value.ToString("0.###", CultureInfo.InvariantCulture) + (ShowPriceLabel ? $"  ({Format(price, decimals)})" : "");
                     canvas.DrawUiText(l, left + 3, y - 3, font, text);
@@ -760,7 +769,7 @@ public sealed class ChartDrawing
         {
             var b = ScreenBounds(layout, series);
             b.Inflate(4, 4);
-            using var box = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1, Color = theme.Selection, PathEffect = SKPathEffect.CreateDash(new[] { 4f, 3f }, 0) };
+            using var box = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1, Color = theme.Selection, PathEffect = Dash4x3 };
             canvas.DrawRect(b, box);
         }
 
@@ -869,7 +878,7 @@ public sealed class ChartDrawing
             fill.Color = (pnlPoints >= 0 ? theme.UpCandle : theme.DownCandle).WithAlpha(60);
             canvas.DrawRect(trail, fill);
             using var dash = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.2f, Color = new SKColor(200, 205, 215, 200),
-                PathEffect = SKPathEffect.CreateDash(new[] { 5f, 4f }, 0) };
+                PathEffect = Dash5x4 };
             canvas.DrawLine(x0, yE, xe, yX, dash);
         }
 
@@ -904,14 +913,22 @@ public sealed class ChartDrawing
     }
 
     // ------------------------------------------------------------------ VWAP anclado y perfil de rango fijo
+    // Estado geométrico aislado por serie (evita corrupción de hit-test al compartir dibujos entre múltiples gráficos)
+    private sealed class HitGeometryState
+    {
+        public readonly List<SKPoint> VwapPath = new();
+        public SKRect? ProfileRect;
+    }
 
-    private readonly List<SKPoint> _vwapPath = new();
-    private SKRect? _profileRect;
+    private ConditionalWeakTable<CandleSeries, HitGeometryState> _hitBySeries = new();
+
+    private HitGeometryState HitState(CandleSeries series) => _hitBySeries.GetOrCreateValue(series);
 
     /// <summary>El VWAP desde el ancla (al tick, desde las operaciones) con sus bandas, como línea vela a vela.</summary>
     private void RenderAnchoredVwap(SKCanvas canvas, ChartLayout layout, CandleSeries series, TradeStore trades, ChartTheme theme, int decimals, SKFont font, SKPaint stroke)
     {
-        _vwapPath.Clear();
+        var vwapPath = HitState(series).VwapPath;
+        vwapPath.Clear();
         var main = layout.Main;
         var (firstBar, bars) = Calc.AnchoredVwap(trades, series, Points[0].Time);
         if (bars.Count == 0) return;
@@ -925,7 +942,7 @@ public sealed class ChartDrawing
             var (v, sd) = bars[b - firstBar];
             if (float.IsNaN(v)) continue;
             float x = layout.CenterX(b);
-            _vwapPath.Add(new SKPoint(x, main.Y(v)));
+            vwapPath.Add(new SKPoint(x, main.Y(v)));
             if (b < from || b > to) continue;
             if (Band1 > 0)
             {
@@ -940,7 +957,7 @@ public sealed class ChartDrawing
             }
         }
 
-        using var band = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = Math.Max(1, Width - 0.5f), Color = Color.WithAlpha(120), PathEffect = SKPathEffect.CreateDash(new[] { 5f, 4f }, 0) };
+        using var band = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = Math.Max(1, Width - 0.5f), Color = Color.WithAlpha(120), PathEffect = Dash5x4 };
         using var fill = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill, Color = FillArgb != 0 ? new SKColor(FillArgb) : Color.WithAlpha(18) };
         void Band(List<SKPoint> up, List<SKPoint> dn)
         {
@@ -958,26 +975,27 @@ public sealed class ChartDrawing
         Band(up2, dn2);
         Band(up1, dn1);
         // la línea solo en lo visible
-        var visible = _vwapPath.Where(p => p.X >= main.Rect.Left - 50 && p.X <= main.Rect.Right + 50).ToArray();
+        var visible = vwapPath.Where(p => p.X >= main.Rect.Left - 50 && p.X <= main.Rect.Right + 50).ToArray();
         if (visible.Length >= 2) canvas.DrawPoints(SKPointMode.Polygon, visible, stroke);
         else if (visible.Length == 1) canvas.DrawCircle(visible[0], 2, stroke);
 
         // ancla y etiqueta con el valor actual
         float xa = XOf(layout, series, Points[0].Time);
-        float ya = _vwapPath.Count > 0 ? _vwapPath[0].Y : main.Y(Points[0].Price);
+        float ya = vwapPath.Count > 0 ? vwapPath[0].Y : main.Y(Points[0].Price);
         canvas.DrawLine(xa, main.Rect.Top, xa, main.Rect.Bottom, band);
         var (last, lastSd) = bars[^1];
         if (!float.IsNaN(last))
         {
             string label = $"{UiText.Tr("VWAP anclado")} {Format(last, decimals)}" + (string.IsNullOrEmpty(Text) ? "" : " · " + Text);
-            DrawBox(canvas, font, Math.Clamp(_vwapPath[^1].X, main.Rect.Left + 60, main.Rect.Right - 60), _vwapPath[^1].Y - font.Spacing - 12, Color, label);
+            DrawBox(canvas, font, Math.Clamp(vwapPath[^1].X, main.Rect.Left + 60, main.Rect.Right - 60), vwapPath[^1].Y - font.Spacing - 12, Color, label);
         }
     }
 
     /// <summary>Perfil de volumen de las operaciones entre los dos puntos (ajustable a sesiones enteras): POC, VAH y VAL.</summary>
     private void RenderFixedRangeProfile(SKCanvas canvas, ChartLayout layout, CandleSeries series, TradeStore trades, ChartTheme theme, int decimals, SKFont font, SKPaint stroke)
     {
-        _profileRect = null;
+        var hit = HitState(series);
+        hit.ProfileRect = null;
         if (Points.Count < 2) return;
         var main = layout.Main;
         var (from, to) = (Points[0].Time, Points[1].Time);
@@ -991,13 +1009,13 @@ public sealed class ChartDrawing
 
         var r = Calc.FixedRangeProfile(trades, series.Instrument, from, to, ProfileRows, ValueAreaPercent);
         float x0 = XOf(layout, series, from), x1 = XOf(layout, series, to);
-        using var edge = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1, Color = Color.WithAlpha(140), PathEffect = SKPathEffect.CreateDash(new[] { 4f, 3f }, 0) };
+        using var edge = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1, Color = Color.WithAlpha(140), PathEffect = Dash4x3 };
         canvas.DrawLine(x0, main.Rect.Top, x0, main.Rect.Bottom, edge);
         canvas.DrawLine(x1, main.Rect.Top, x1, main.Rect.Bottom, edge);
         if (r == null || r.MaxVolume <= 0) return;
 
         float yTop = main.Y((double)(r.High + series.Instrument.TickSize)), yBot = main.Y((double)r.Low);
-        _profileRect = new SKRect(Math.Min(x0, x1), yTop, Math.Max(x0, x1), yBot);
+        hit.ProfileRect = new SKRect(Math.Min(x0, x1), yTop, Math.Max(x0, x1), yBot);
         float maxW = Math.Max(4, (x1 - x0) * Math.Clamp(ProfileWidthPercent, 5, 100) / 100f);
         using var fill = new SKPaint { IsAntialias = false, Style = SKPaintStyle.Fill };
         var baseColor = FillArgb != 0 ? new SKColor(FillArgb) : Color.WithAlpha(90);
@@ -1127,7 +1145,8 @@ public sealed class ChartDrawing
         if (Kind == DrawingKind.FixedRangeProfile && Points.Count >= 2)
         {
             // los bordes del rango, a media altura de lo que ocupa el perfil
-            float ym = _profileRect is { } pr ? pr.MidY : (main.Y(Points[0].Price) + main.Y(Points[1].Price)) / 2;
+            var pr = _hitBySeries.TryGetValue(series, out var st) ? st.ProfileRect : null;
+            float ym = pr is { } r ? r.MidY : (main.Y(Points[0].Price) + main.Y(Points[1].Price)) / 2;
             yield return (XOf(layout, series, Points[0].Time), ym);
             yield return (XOf(layout, series, Points[1].Time), ym);
             yield break;
@@ -1135,7 +1154,7 @@ public sealed class ChartDrawing
 
         if (Kind == DrawingKind.AnchoredVwap)
         {
-            float ya = _vwapPath.Count > 0 ? _vwapPath[0].Y : main.Y(Points[0].Price);
+            float ya = _hitBySeries.TryGetValue(series, out var st) && st.VwapPath.Count > 0 ? st.VwapPath[0].Y : main.Y(Points[0].Price);
             yield return (XOf(layout, series, Points[0].Time), ya);
             yield break;
         }
@@ -1241,16 +1260,18 @@ public sealed class ChartDrawing
                 return Math.Abs(x - x0 - 20) <= 30 && Math.Abs(y - y0 + 6) <= 10 + FontSize / 2;
             case DrawingKind.AnchoredVwap:
             {
-                // cerca de la línea del VWAP (los valores calculados en el último dibujo)
-                if (_vwapPath.Count < 2 || x < x0 - tol) return false;
-                for (int i = 1; i < _vwapPath.Count; i++)
-                    if (DistanceToSegment(x, y, _vwapPath[i - 1].X, _vwapPath[i - 1].Y, _vwapPath[i].X, _vwapPath[i].Y, false) <= tol) return true;
+                // cerca de la línea del VWAP (los valores calculados en el último dibujo de esta serie)
+                if (!_hitBySeries.TryGetValue(series, out var st) || st.VwapPath.Count < 2 || x < x0 - tol) return false;
+                var vp = st.VwapPath;
+                for (int i = 1; i < vp.Count; i++)
+                    if (DistanceToSegment(x, y, vp[i - 1].X, vp[i - 1].Y, vp[i].X, vp[i].Y, false) <= tol) return true;
                 return false;
             }
             case DrawingKind.FixedRangeProfile:
             {
-                if (_profileRect is not { } pr) return new SKRect(Math.Min(x0, x1) - tol, plot.Top, Math.Max(x0, x1) + tol, plot.Bottom).Contains(x, y);
-                return new SKRect(pr.Left - tol, pr.Top - tol, pr.Right + tol, pr.Bottom + tol).Contains(x, y);
+                var pr = _hitBySeries.TryGetValue(series, out var st) ? st.ProfileRect : null;
+                if (pr is not { } r) return new SKRect(Math.Min(x0, x1) - tol, plot.Top, Math.Max(x0, x1) + tol, plot.Bottom).Contains(x, y);
+                return new SKRect(r.Left - tol, r.Top - tol, r.Right + tol, r.Bottom + tol).Contains(x, y);
             }
             default:
             {

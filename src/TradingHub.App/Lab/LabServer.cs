@@ -570,7 +570,10 @@ internal static class LabServer
 
     private static List<string> IndicatorFiles() =>
         Directory.Exists(AppPaths.UserIndicators)
-            ? Directory.EnumerateFiles(AppPaths.UserIndicators, "*.cs", SearchOption.AllDirectories).Where(f => !f.Contains("/bin/") && !f.Contains("/obj/")).OrderBy(f => f).ToList()
+            ? Directory.EnumerateFiles(AppPaths.UserIndicators, "*.*", SearchOption.AllDirectories)
+                .Where(f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".kvs", StringComparison.OrdinalIgnoreCase))
+                .Where(f => !TradingHub.Scripting.ScriptCompiler.IsBuildArtifactPath(f))
+                .OrderBy(f => f).ToList()
             : new List<string>();
 
     /// <summary>Compila todos los indicadores propios juntos (como la app): los nombres visibles de los que compilan.</summary>
@@ -581,6 +584,7 @@ internal static class LabServer
         if (res.Success && res.Assembly != null)
             foreach (var t in res.Assembly.GetTypes().Where(t => !t.IsAbstract && typeof(TradingHub.Indicators.Indicator).IsAssignableFrom(t)))
                 list.Add((t.Name, TradingHub.Indicators.Indicator.DefaultName(t)));
+        res.Unload();
         return (res, list);
     }
 

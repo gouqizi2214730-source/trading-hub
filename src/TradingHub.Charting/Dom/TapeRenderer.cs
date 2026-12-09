@@ -42,11 +42,22 @@ public sealed class TapeModel
     public int NewSinceAnchor => Anchor is { } a ? Math.Max(0, Data.Trades.Count - 1 - a) : 0;
 }
 
-public sealed class TapeRenderer
+public sealed class TapeRenderer : IDisposable
 {
     private readonly SKPaint _fill = new() { IsAntialias = false };
     private readonly SKPaint _text = new() { IsAntialias = true };
+    private readonly List<Row> _rows = new(64);
+    private decimal[] _volBuf = new decimal[64];
     private const float RowH = 16, HeaderH = 20;
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _fill.Dispose();
+        _text.Dispose();
+    }
 
     private ChartTheme? _theme;
 
@@ -61,6 +72,7 @@ public sealed class TapeRenderer
 
     public void Render(SKCanvas canvas, TapeModel tape, float width, float height)
     {
+        if (_disposed) return;
         var t = Theme;
         var inst = tape.Data.Instrument;
         _fill.Color = t.BackgroundTop;
@@ -80,9 +92,12 @@ public sealed class TapeRenderer
 
         int maxRows = (int)((height - HeaderH) / RowH) + 1;
         if (tape.Anchor is { } anchor && anchor >= tape.Data.Trades.Count - 1) tape.Anchor = null;
-        var rows = Collect(tape, maxRows);
+        Collect(tape, maxRows, _rows);
+        var rows = _rows;
         decimal hl = tape.HighlightVolume > 0 ? tape.HighlightVolume : AutoHighlight(rows);
-        int dec = Rendering.FootprintRenderer.ChooseDecimals(rows.Count > 0 ? rows.Max(r => r.Volume) : 0, inst.VolumeDecimals);
+        decimal maxRowVol = 0;
+        for (int i = 0; i < rows.Count; i++) if (rows[i].Volume > maxRowVol) maxRowVol = rows[i].Volume;
+        int dec = Rendering.FootprintRenderer.ChooseDecimals(maxRowVol, inst.VolumeDecimals);
         float baseOff = RowH / 2 - font.Metrics.Ascent / 2 - font.Metrics.Descent / 2;
 
         for (int i = 0; i < rows.Count; i++)
@@ -165,25 +180,26 @@ public sealed class TapeRenderer
         return j;
     }
 
-    private static decimal AutoHighlight(List<Row> rows)
+    private decimal AutoHighlight(List<Row> rows)
     {
-        if (rows.Count < 20) return 0;
-        var vols = rows.Select(r => r.Volume).OrderBy(v => v).ToArray();
-        return vols[(int)(vols.Length * 0.95)];
+        int n = rows.Count;
+        if (n < 20) return 0;
+        if (_volBuf.Length < n) _volBuf = new decimal[Math.Max(n, _volBuf.Length * 2)];
+        for (int i = 0; i < n; i++) _volBuf[i] = rows[i].Volume;
+        Array.Sort(_volBuf, 0, n);
+        return _volBuf[(int)(n * 0.95)];
     }
 
-    private static List<Row> Collect(TapeModel tape, int max)
+    private static void Collect(TapeModel tape, int max, List<Row> res)
     {
-        var res = new List<Row>(max);
+        res.Clear();
         var s = tape.Data.Trades;
         int i = Math.Min(tape.Anchor ?? s.Count - 1, s.Count - 1);
         int scanned = 0;
         while (i >= 0 && res.Count < max && scanned < 200_000)
         {
-            long t = s.GetTimeTicks(i);
-            var side = s.GetSide(i);
-            decimal vol = s.GetVolume(i);
-            decimal price = s.GetPrice(i);
+            s.ReadAt(i, out _, out long t, out long pTicks, out decimal vol, out var side);
+            decimal price = tape.Data.Instrument.FromTicks(pTicks);
             int count = 1;
             int j = i - 1;
             if (tape.Aggregate)
@@ -201,7 +217,5 @@ public sealed class TapeRenderer
             if (vol >= tape.MinVolume && (tape.MinUsd <= 0 || vol * price >= tape.MinUsd)) res.Add(new Row(new DateTime(t, DateTimeKind.Utc), price, vol, side, count));
             i = j;
         }
-
-        return res;
     }
 }

@@ -24,7 +24,7 @@ public class LiquiditySweeps : SceneIndicator
     [Display(Name = "Velas a cada lado del swing", GroupName = "Cálculo", Order = 10)] [Range(1, 100)] public int Length { get; set; } = 5;
     [Display(Name = "Qué barridos", GroupName = "Cálculo", Order = 11)] public SweepMode Mode { get; set; } = SweepMode.All;
     [Display(Name = "Alargar el área hasta que se rompa", GroupName = "Cálculo", Order = 12)] public bool Extend { get; set; } = true;
-    [Display(Name = "Velas que vive un área", GroupName = "Cálculo", Order = 13)] [Range(1, 5000)] public int MaxBars { get; set; } = 300;
+    [Display(Name = "Velas que vive un área", GroupName = "Cálculo", Order = 13)] [Range(1, 5000)] public new int MaxBars { get; set; } = 300;
     [Display(Name = "Áreas", GroupName = "Dibujo", Order = 20)] public bool ShowZones { get; set; } = true;
     [Display(Name = "Etiquetas (mecha / re-prueba)", GroupName = "Dibujo", Order = 21)] public bool ShowTriggers { get; set; } = true;
     [Display(Name = "Fondo en la vela del barrido", GroupName = "Dibujo", Order = 22)] public bool ShowBackground { get; set; } = true;
@@ -830,7 +830,7 @@ public class BreakoutTestsRetests : SceneIndicator
 
     [Display(Name = "Zonas", GroupName = "Cálculo", Order = 10)] public Side Display { get; set; } = Side.Both;
     [Display(Name = "Ancho (× ATR 200)", GroupName = "Cálculo", Order = 11)] [Range(0.05, 10)] public decimal Width { get; set; } = 1;
-    [Display(Name = "Velas que vive una zona", GroupName = "Cálculo", Order = 12)] [Range(10, 5000)] public int MaxBars { get; set; } = 500;
+    [Display(Name = "Velas que vive una zona", GroupName = "Cálculo", Order = 12)] [Range(10, 5000)] public new int MaxBars { get; set; } = 500;
     [Display(Name = "Solo la última prueba", GroupName = "Cálculo", Order = 13)] public bool OnlyLast { get; set; }
     [Display(Name = "Velas mínimas entre marcas", GroupName = "Cálculo", Order = 14)] [Range(0, 100)] public int MinBars { get; set; }
     [Display(Name = "Velas a la izquierda", GroupName = "Cálculo", Order = 15)] [Range(1, 100)] public int Left { get; set; } = 10;

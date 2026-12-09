@@ -64,9 +64,6 @@ public class WhaleMicroFlow : Indicator
     private decimal _microMaxUsd = 1_000m;
     private bool _showCvd = true;
     private bool _resetDaily;
-    private decimal _wCvdAcc;
-    private decimal _mCvdAcc;
-    private int _committedBar = -1;
 
     private static readonly Color ColWhaleBuy = Color.FromArgb(230, 38, 194, 129);
     private static readonly Color ColWhaleSell = Color.FromArgb(230, 240, 82, 90);
@@ -103,17 +100,79 @@ public class WhaleMicroFlow : Indicator
     [Display(Name = "Reiniciar CVD cada sesión", GroupName = "Cálculo", Order = 31)]
     public bool ResetDaily { get => _resetDaily; set { _resetDaily = value; RecalculateValues(); } }
 
+    private int _liveBar = -1;
+    private long _liveBarTimeTicks;
+    private int _liveOffset;
+    private bool _liveAnyTrade;
+    private decimal _liveWBuy, _liveWSell, _liveMBuy, _liveMSell;
+    private Action<BarTrade>? _tradeVisitor;
+
+    private void AccumulateTrade(BarTrade tr)
+    {
+        if (tr.Id < 0 || tr.Volume <= 0) return; // historia sintética de velas
+        _liveAnyTrade = true;
+        decimal notional = tr.Volume * tr.Price;
+        decimal val = _unit == FlowUnit.QuoteUsd ? notional : tr.Volume;
+        if (notional >= _whaleMinUsd)
+        {
+            if (tr.IsBuy) _liveWBuy += val;
+            else _liveWSell += val;
+        }
+        else if (notional > 0 && notional <= _microMaxUsd)
+        {
+            if (tr.IsBuy) _liveMBuy += val;
+            else _liveMSell += val;
+        }
+    }
+
     protected override void OnRecalculate()
     {
-        _wCvdAcc = 0;
-        _mCvdAcc = 0;
-        _committedBar = -1;
+        _liveBar = -1;
+        _liveBarTimeTicks = 0;
+        _liveOffset = 0;
+        _liveAnyTrade = false;
+        _liveWBuy = _liveWSell = _liveMBuy = _liveMSell = 0m;
         bool showW = _mode != FlowMode.MicroOnly;
         bool showM = _mode != FlowMode.WhaleOnly;
         _whaleDelta.VisualType = showW ? VisualMode.Histogram : VisualMode.Hide;
         _microDelta.VisualType = showM ? VisualMode.Histogram : VisualMode.Hide;
         _whaleCvd.VisualType = _showCvd && showW ? VisualMode.Line : VisualMode.Hide;
         _microCvd.VisualType = _showCvd && showM ? VisualMode.Line : VisualMode.Hide;
+    }
+
+    /// <summary>
+    /// Clasifica operaciones individuales reales (ticks) por nocional en USD para distinguir ballenas de minoristas
+    /// sin depender del paso de filas del footprint; solo cae a niveles agregados en velas sintéticas sin ticks.
+    /// </summary>
+    public static (decimal WhaleDelta, decimal MicroDelta) ComputeBarTierDelta(
+        IEnumerable<BarTrade> trades,
+        IndicatorCandle candle,
+        decimal whaleMinUsd,
+        decimal microMaxUsd,
+        bool inQuoteUsd)
+    {
+        decimal wBuy = 0, wSell = 0, mBuy = 0, mSell = 0;
+        bool anyTrade = false;
+        foreach (var tr in trades)
+        {
+            if (tr.Id < 0 || tr.Volume <= 0) continue; // historia sintética de velas
+            anyTrade = true;
+            decimal notional = tr.Volume * tr.Price;
+            decimal val = inQuoteUsd ? notional : tr.Volume;
+            if (notional >= whaleMinUsd)
+            {
+                if (tr.IsBuy) wBuy += val;
+                else wSell += val;
+            }
+            else if (notional > 0 && notional <= microMaxUsd)
+            {
+                if (tr.IsBuy) mBuy += val;
+                else mSell += val;
+            }
+        }
+
+        if (anyTrade) return (wBuy - wSell, mBuy - mSell);
+        return ComputeBarTierDelta(candle, whaleMinUsd, microMaxUsd, inQuoteUsd);
     }
 
     public static (decimal WhaleDelta, decimal MicroDelta) ComputeBarTierDelta(
@@ -160,21 +219,22 @@ public class WhaleMicroFlow : Indicator
 
     protected override void OnCalculate(int bar, decimal value)
     {
-        if (bar == 0)
-        {
-            _wCvdAcc = 0;
-            _mCvdAcc = 0;
-            _committedBar = -1;
-        }
-        else if (_resetDaily && IsNewSession(bar) && bar > _committedBar)
-        {
-            _wCvdAcc = 0;
-            _mCvdAcc = 0;
-        }
-
         var c = GetCandle(bar);
         bool inQuote = _unit == FlowUnit.QuoteUsd;
-        var (wDelta, mDelta) = ComputeBarTierDelta(c, _whaleMinUsd, _microMaxUsd, inQuote);
+        if (bar != _liveBar || c.Time.Ticks != _liveBarTimeTicks)
+        {
+            _liveBar = bar;
+            _liveBarTimeTicks = c.Time.Ticks;
+            _liveOffset = 0;
+            _liveAnyTrade = false;
+            _liveWBuy = _liveWSell = _liveMBuy = _liveMSell = 0m;
+        }
+
+        _tradeVisitor ??= AccumulateTrade;
+        _liveOffset = VisitTrades(bar, _liveOffset, _tradeVisitor);
+        var (wDelta, mDelta) = _liveAnyTrade
+            ? (_liveWBuy - _liveWSell, _liveMBuy - _liveMSell)
+            : ComputeBarTierDelta(c, _whaleMinUsd, _microMaxUsd, inQuote);
 
         _whaleDelta[bar] = wDelta;
         _whaleDelta.Colors[bar] = wDelta >= 0 ? ColWhaleBuy : ColWhaleSell;
@@ -186,12 +246,5 @@ public class WhaleMicroFlow : Indicator
         decimal baseM = bar > 0 && !(_resetDaily && IsNewSession(bar)) ? _microCvd[bar - 1] : 0m;
         _whaleCvd[bar] = baseW + wDelta;
         _microCvd[bar] = baseM + mDelta;
-
-        if (bar < CurrentBar - 1 && bar > _committedBar)
-        {
-            _wCvdAcc = _whaleCvd[bar];
-            _mCvdAcc = _microCvd[bar];
-            _committedBar = bar;
-        }
     }
 }

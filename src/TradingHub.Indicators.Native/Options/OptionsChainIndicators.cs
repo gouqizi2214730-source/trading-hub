@@ -885,7 +885,7 @@ public class DayType : SceneIndicator
         OptionsData.Changed -= _changed;
     }
 
-    private static string Name(State s) => s switch { State.Pinned => "Clavado", State.Trending => "En tendencia", State.Volatile => "Volátil", _ => "Indeciso" };
+    private new static string Name(State s) => s switch { State.Pinned => "Clavado", State.Trending => "En tendencia", State.Volatile => "Volátil", _ => "Indeciso" };
 
     protected override void Build(Scene s)
     {

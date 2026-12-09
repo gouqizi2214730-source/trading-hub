@@ -112,6 +112,60 @@ public sealed class TradeStore
         Volatile.Write(ref _chunks, Array.Empty<Chunk>());
     }
 
+    /// <summary>Construye un almacén nuevo fuera del hilo de UI (sin tocar la UI).</summary>
+    public static TradeStore BuildFrom(Instrument instrument, IReadOnlyList<Trade> trades)
+    {
+        var store = new TradeStore(instrument);
+        int n = trades.Count;
+        if (n == 0) return store;
+        int chunkCount = (n + ChunkSize - 1) >> ChunkBits;
+        var chunks = new Chunk[chunkCount];
+        for (int c = 0; c < chunkCount; c++) chunks[c] = new Chunk();
+        store._chunks = chunks;
+        long lastId = -1;
+        for (int i = 0; i < n; i++)
+        {
+            var t = trades[i];
+            var ch = chunks[i >> ChunkBits];
+            int o = i & ChunkMask;
+            ch.Ids[o] = t.Id;
+            ch.Times[o] = t.Time.Ticks;
+            ch.Prices[o] = instrument.ToTicks(t.Price);
+            var (mantissa, scale, neg) = PackVolume(t.Volume);
+            ch.Volumes[o] = mantissa;
+            ch.Sides[o] = (byte)(((byte)t.Side & 0x03) | ((scale & 0x1F) << 2) | (neg ? 0x80 : 0));
+            if (t.Id > lastId) lastId = t.Id;
+        }
+
+        store.LastId = lastId;
+        store._count = n;
+        return store;
+    }
+
+    /// <summary>Reemplaza todo el contenido en O(1) en el hilo de UI a partir de un almacén preparado en segundo plano.</summary>
+    public void SwapFrom(TradeStore prepared)
+    {
+        Volatile.Write(ref _generation, _generation + 1);
+        Volatile.Write(ref _count, 0);
+        Volatile.Write(ref _chunks, prepared._chunks);
+        LastId = prepared.LastId;
+        Volatile.Write(ref _count, prepared._count);
+        Volatile.Write(ref _generation, _generation + 1);
+    }
+
+    /// <summary>Copia los datos de un índice con una sola lectura volátil del bloque.</summary>
+    public void ReadAt(int i, out long id, out long timeTicks, out long priceTicks, out decimal volume, out TradeSide side)
+    {
+        var ch = GetChunk(i);
+        int o = i & ChunkMask;
+        id = ch.Ids[o];
+        timeTicks = ch.Times[o];
+        priceTicks = ch.Prices[o];
+        byte s = ch.Sides[o];
+        volume = UnpackVolume(ch.Volumes[o], s);
+        side = (TradeSide)(s & 0x03);
+    }
+
     private Chunk GetChunk(int i)
     {
         var chunks = Volatile.Read(ref _chunks);

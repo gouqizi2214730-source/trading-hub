@@ -347,7 +347,7 @@ public sealed class BybitAccountClient : IDisposable
 public sealed class BybitBroker : ITradingAccount, IDisposable
 {
     private readonly BybitAccountClient _client;
-    private readonly InstrumentData _data;
+    private InstrumentData _data;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _kick = new(0, 1);
     private readonly object _gate = new();
@@ -366,10 +366,13 @@ public sealed class BybitBroker : ITradingAccount, IDisposable
         _ = Task.Run(PollLoop);
     }
 
+    public InstrumentData Data => Volatile.Read(ref _data);
+    public void RebindData(InstrumentData data) => Volatile.Write(ref _data, data);
+
     public string Name { get; }
     public bool IsReal => _client.Settings.IsReal;
-    public decimal LastPrice => _data.LastPrice;
-    public Instrument Instrument => _data.Instrument;
+    public decimal LastPrice => Volatile.Read(ref _data).LastPrice;
+    public Instrument Instrument => Volatile.Read(ref _data).Instrument;
     public Position Position { get; }
     public IEnumerable<Order> ActiveOrders => _active;
     public string? LastError { get; private set; }
@@ -479,6 +482,7 @@ public sealed class BybitBroker : ITradingAccount, IDisposable
                 {
                     status = res.Status;
                     o.Unfilled = Math.Max(0, o.QuantityToFill - res.Executed);
+                    if (res.AvgPrice > 0) o.AverageFillPrice = res.AvgPrice;
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -487,11 +491,15 @@ public sealed class BybitBroker : ITradingAccount, IDisposable
             }
 
             Finish(o, status);
+            lock (_gate)
+            {
+                if (o.ExchangeOrderId.Length > 0) _byId.Remove(o.ExchangeOrderId);
+                foreach (var kv in _byLink.Where(kv => ReferenceEquals(kv.Value, o)).Select(kv => kv.Key).ToList())
+                    _byLink.Remove(kv);
+            }
         }
 
-        Position.Volume = pos?.Size ?? 0;
-        Position.AveragePrice = pos?.AvgPrice ?? 0;
-        Position.UnrealizedPnL = pos?.UnrealizedPnl ?? 0;
+        Position.Update(pos?.Size ?? 0, pos?.AvgPrice ?? 0, pos?.UnrealizedPnl ?? 0);
     }
 
     private static void Finish(Order o, string bybitStatus)
@@ -645,10 +653,26 @@ public sealed class BybitBroker : ITradingAccount, IDisposable
 
     public void Flatten()
     {
-        CancelAll();
-        var q = Position.Volume;
-        if (q > 0) Send(OrderDirections.Sell, OrderTypes.Market, q, 0, "Cerrar", reduceOnly: true);
-        else if (q < 0) Send(OrderDirections.Buy, OrderTypes.Market, -q, 0, "Cerrar", reduceOnly: true);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _client.CancelAllAsync(Instrument.Symbol, _cts.Token).ConfigureAwait(false);
+                var pos = await _client.GetPositionAsync(Instrument.Symbol, _cts.Token).ConfigureAwait(false);
+                Position.Update(pos?.Size ?? 0, pos?.AvgPrice ?? 0, pos?.UnrealizedPnl ?? 0);
+                var q = Position.Volume;
+                if (q > 0) await _client.PlaceOrderAsync(Instrument.Symbol, OrderDirections.Sell, OrderTypes.Market, q, 0, reduceOnly: true, "", LastPrice, _cts.Token).ConfigureAwait(false);
+                else if (q < 0) await _client.PlaceOrderAsync(Instrument.Symbol, OrderDirections.Buy, OrderTypes.Market, -q, 0, reduceOnly: true, "", LastPrice, _cts.Token).ConfigureAwait(false);
+                LastError = null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                LastError = ex.Message;
+            }
+
+            Changed?.Invoke();
+            Kick();
+        });
     }
 
     public void Reverse()

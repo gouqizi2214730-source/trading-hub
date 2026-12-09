@@ -21,7 +21,7 @@ namespace TradingHub.App.Views;
 internal sealed class ChartTraderPanel : UserControl
 {
     private readonly TradingView _host;
-    private readonly ChartTab _chart;
+    private ChartTab _chart;
     private readonly ComboBox _account = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly Button _cross = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Padding = new Thickness(8, 4) };
     private readonly NumericUpDown _qty = new() { Minimum = 0, Maximum = 1_000_000, FormatString = "0.########", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -47,6 +47,9 @@ internal sealed class ChartTraderPanel : UserControl
     private readonly TextBlock _realWarning = new() { Text = "CUENTA REAL", Foreground = Brushes.OrangeRed, FontWeight = FontWeight.Bold, FontSize = 11, IsVisible = false };
     private readonly TextBlock _accountHint = new() { FontSize = 11, Height = 16, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis, Foreground = Ui.Warn, IsVisible = false };
     private string _settingsKey = "";
+    private string? _lastCrossSymbol = "\0";
+    private decimal _lastBestAsk = decimal.MinValue;
+    private decimal _lastBestBid = decimal.MinValue;
     private bool _syncing;
 
     /// <param name="docked">En el panel de la derecha (junto al DOM): siempre abierto y del ancho del panel.</param>
@@ -78,6 +81,17 @@ internal sealed class ChartTraderPanel : UserControl
     /// <summary>Gráfico al que opera este panel.</summary>
     public ChartTab Chart => _chart;
 
+    /// <summary>Cambia el gráfico al que opera este panel (panel acoplado: evita recrear controles al cambiar pestaña).</summary>
+    public void Bind(ChartTab chart)
+    {
+        if (ReferenceEquals(_chart, chart)) return;
+        _chart = chart;
+        _settingsKey = "";
+        _lastCrossSymbol = "\0";
+        _lastBestAsk = decimal.MinValue;
+        _lastBestBid = decimal.MinValue;
+    }
+
     public void ApplyVisible()
     {
         _expanded.IsVisible = _docked || _chart.TraderVisible;
@@ -95,8 +109,9 @@ internal sealed class ChartTraderPanel : UserControl
         _account.SelectionChanged += (_, _) =>
         {
             if (_syncing || _account.SelectedItem is not ComboBoxItem { Tag: AccountOption a } || a.Id == _chart.AccountId) return;
+            var target = _chart;
             // después de que el selector termine de cerrarse (cambiarlo adentro de su propio evento lo dejaba trabado)
-            Dispatcher.UIThread.Post(() => _host.SetChartAccount(_chart, a.Id));
+            Dispatcher.UIThread.Post(() => _host.SetChartAccount(target, a.Id));
         };
         _cross.Click += (_, _) => ShowCrossPicker();
         ToolTip.SetTip(_cross, "Cross trading: mirás este gráfico y las órdenes van a otro instrumento (por ejemplo, mirás el ES y ejecutás en el MES)");
@@ -260,11 +275,11 @@ internal sealed class ChartTraderPanel : UserControl
             foreach (var o in a.ActiveOrders.Where(o => o.Direction == dir).ToList()) a.Cancel(o);
         }, dir == OrderDirections.Buy ? "Órdenes de compra canceladas" : "Órdenes de venta canceladas");
 
-    private BracketTemplate? Template() => _host.TradeData(_chart) is { } data ? _host.Services.Settings.BracketTemplateFor(data.Instrument.Key) : null;
+    private BracketTemplate? CurrentTemplate() => _host.TradeData(_chart) is { } data ? _host.Services.Settings.BracketTemplateFor(data.Instrument.Key) : null;
 
     private void EditTemplate(Action<BracketTemplate> edit, bool reload = false)
     {
-        if (_syncing || Template() is not { } t) return;
+        if (_syncing || CurrentTemplate() is not { } t) return;
         edit(t);
         _host.Services.Settings.Save();
         _templateSig = Sig(t);
@@ -348,14 +363,15 @@ internal sealed class ChartTraderPanel : UserControl
 
     private async void ShowCrossPicker()
     {
+        var chart = _chart;
         var list = new ListBox { MaxHeight = 320, Width = 260 };
         var search = new TextBox { Watermark = "Buscar instrumento (MES, MNQ, BTCUSDC…)" };
         var flyout = new Flyout { Placement = PlacementMode.LeftEdgeAlignedTop };
-        var none = new ListBoxItem { Content = $"Ninguno · ejecutar en {_chart.Symbol}", Tag = "" };
+        var none = new ListBoxItem { Content = $"Ninguno · ejecutar en {chart.Symbol}", Tag = "" };
         IReadOnlyList<Instrument> instruments = Array.Empty<Instrument>();
         try
         {
-            instruments = await InstrumentPicker.InstrumentsAsync(_host.Services, _chart.FeedId);
+            instruments = await InstrumentPicker.InstrumentsAsync(_host.Services, chart.FeedId);
         }
         catch (Exception ex)
         {
@@ -368,9 +384,9 @@ internal sealed class ChartTraderPanel : UserControl
             list.Items.Clear();
             list.Items.Add(none);
             // primero los "hermanos" del instrumento (mismo subyacente: ES ↔ MES, NQ ↔ MNQ, BTC…)
-            var root = Root(_chart.Symbol);
+            var root = Root(chart.Symbol);
             foreach (var i in instruments
-                         .Where(i => !i.Symbol.Equals(_chart.Symbol, StringComparison.OrdinalIgnoreCase))
+                         .Where(i => !i.Symbol.Equals(chart.Symbol, StringComparison.OrdinalIgnoreCase))
                          .Where(i => q.Length == 0 || i.Symbol.Contains(q, StringComparison.OrdinalIgnoreCase) || i.Description.Contains(q, StringComparison.OrdinalIgnoreCase))
                          .OrderBy(i => Root(i.Symbol) == root ? 0 : 1)
                          .Take(200))
@@ -388,7 +404,7 @@ internal sealed class ChartTraderPanel : UserControl
         {
             if (list.SelectedItem is not ListBoxItem { Tag: string symbol }) return;
             flyout.Hide();
-            await _host.SetCrossTradingAsync(_chart, symbol.Length == 0 ? null : symbol);
+            await _host.SetCrossTradingAsync(chart, symbol.Length == 0 ? null : symbol);
         };
         Fill();
         flyout.Content = Ui.V(8, Ui.H3("Ejecutar en"), search, list, Ui.Faint("Las órdenes, el stop y los objetivos de este gráfico van al instrumento elegido; los precios se mandan tal cual (ideal para mini y micro).")).Also(v =>
@@ -448,6 +464,8 @@ internal sealed class ChartTraderPanel : UserControl
         if (key != _settingsKey)
         {
             _settingsKey = key;
+            _lastBestAsk = decimal.MinValue;
+            _lastBestBid = decimal.MinValue;
             _syncing = true;
             decimal step = inst.VolumeStep > 0 ? inst.VolumeStep : 1;
             decimal[] presets = step >= 1 ? new[] { 1m, 2m, 5m, 10m } : new[] { step, step * 10, step * 100, step * 1000 };
@@ -471,18 +489,33 @@ internal sealed class ChartTraderPanel : UserControl
             LoadTemplate(_host.Services.Settings.BracketTemplateFor(inst.Key));
         }
 
-        if (_docked) _chartLabel.Text = $"Opera en el gráfico activo: {_chart.Symbol} · {model.Period.DisplayName}";
+        if (_docked)
+        {
+            string lbl = $"Opera en el gráfico activo: {_chart.Symbol} · {model.Period.DisplayName}";
+            if (_chartLabel.Text != lbl) _chartLabel.Text = lbl;
+        }
 
         // cuentas de Rithmic: si todavía no aparecen, se dice por qué (conectando, rechazo…). En los gráficos de Rithmic el
         // renglón queda reservado aunque esté vacío: que el aviso aparezca o se vaya nunca corre los botones de abajo
-        var rithmic = _host.Services.RithmicStatusFor(data);
-        _accountHint.Text = rithmic ?? "";
-        ToolTip.SetTip(_accountHint, rithmic);
-        _accountHint.IsVisible = _host.Services.Connections.Enabled.Any(x => x.IsRithmic && x.MarketDataId == data.Instrument.FeedId);
+        bool isRithmicFeed = _host.Services.Connections.Enabled.Any(x => x.IsRithmic && x.MarketDataId == data.Instrument.FeedId);
+        _accountHint.IsVisible = isRithmicFeed;
+        if (isRithmicFeed)
+        {
+            var rithmic = _host.Services.RithmicStatusFor(data) ?? "";
+            if (_accountHint.Text != rithmic)
+            {
+                _accountHint.Text = rithmic;
+                ToolTip.SetTip(_accountHint, rithmic.Length > 0 ? rithmic : null);
+            }
+        }
 
-        _cross.Content = _chart.CrossSymbol is { } cs
-            ? Ui.H(6, Ui.Icon(MaterialIconKind.SwapHorizontal, 14, Ui.Accent), new TextBlock { Text = cs, FontWeight = FontWeight.SemiBold })
-            : Ui.H(6, Ui.Icon(MaterialIconKind.SwapHorizontal, 14, Ui.Text2), new TextBlock { Text = "Ninguno", Classes = { "muted" } });
+        if (_lastCrossSymbol != _chart.CrossSymbol)
+        {
+            _lastCrossSymbol = _chart.CrossSymbol;
+            _cross.Content = _chart.CrossSymbol is { } cs
+                ? Ui.H(6, Ui.Icon(MaterialIconKind.SwapHorizontal, 14, Ui.Accent), new TextBlock { Text = cs, FontWeight = FontWeight.SemiBold })
+                : Ui.H(6, Ui.Icon(MaterialIconKind.SwapHorizontal, 14, Ui.Text2), new TextBlock { Text = "Ninguno", Classes = { "muted" } });
+        }
         if (_chart.CrossSymbol != null)
         {
             decimal a = data.LastPrice, b = tradeData.LastPrice;
@@ -497,11 +530,21 @@ internal sealed class ChartTraderPanel : UserControl
             _target.IsVisible = false;
         }
 
-        string Px(decimal p) => p > 0 ? inst.FormatPrice(p) : "—";
-        _buyAsk.Text = Px(tradeData.BestAsk);
-        _sellAsk.Text = Px(tradeData.BestAsk);
-        _buyBid.Text = Px(tradeData.BestBid);
-        _sellBid.Text = Px(tradeData.BestBid);
+        decimal askPx = tradeData.BestAsk, bidPx = tradeData.BestBid;
+        if (askPx != _lastBestAsk)
+        {
+            _lastBestAsk = askPx;
+            string sAsk = askPx > 0 ? inst.FormatPrice(askPx) : "—";
+            _buyAsk.Text = sAsk;
+            _sellAsk.Text = sAsk;
+        }
+        if (bidPx != _lastBestBid)
+        {
+            _lastBestBid = bidPx;
+            string sBid = bidPx > 0 ? inst.FormatPrice(bidPx) : "—";
+            _buyBid.Text = sBid;
+            _sellBid.Text = sBid;
+        }
 
         var acc = _host.AccountOf(_chart);
         var pos = acc?.Position;

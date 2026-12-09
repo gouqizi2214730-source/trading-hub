@@ -406,7 +406,7 @@ public sealed class TradovateTradingSession : IDisposable
 /// </summary>
 public sealed class TradovateBroker : ITradingAccount, IDisposable
 {
-    private readonly InstrumentData _data;
+    private InstrumentData _data;
     private readonly TradovateTradingSession _session;
     private readonly TradovateAccount _account;
     private readonly object _gate = new();
@@ -426,17 +426,20 @@ public sealed class TradovateBroker : ITradingAccount, IDisposable
         _ = ContractAsync();
     }
 
+    public InstrumentData Data => Volatile.Read(ref _data);
+    public void RebindData(InstrumentData data) => Volatile.Write(ref _data, data);
+
     public string Name { get; }
     public bool IsReal => !_session.IsDemo;
-    public Instrument Instrument => _data.Instrument;
-    public decimal LastPrice => _data.LastPrice;
+    public Instrument Instrument => Volatile.Read(ref _data).Instrument;
+    public decimal LastPrice => Volatile.Read(ref _data).LastPrice;
     public Position Position { get; }
     public IEnumerable<Order> ActiveOrders => _active;
     public string? LastError { get; private set; }
     public event Action? Changed;
 
     /// <summary>Raíz del contrato (NQ) aunque el gráfico sea de otra conexión.</summary>
-    private string Root => _data.Instrument.Symbol.Split(' ', ':')[0];
+    private string Root => Volatile.Read(ref _data).Instrument.Symbol.Split(' ', ':')[0];
 
     private async Task<(long Id, string Name)> ContractAsync()
     {

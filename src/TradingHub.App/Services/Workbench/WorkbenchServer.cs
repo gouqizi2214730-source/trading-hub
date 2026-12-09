@@ -36,6 +36,7 @@ public sealed class WorkbenchServer : IAsyncDisposable
 
     private readonly AppServices _svc;
     private WebApplication? _app;
+    private PhysicalFileProvider? _wbFiles;
     private readonly HttpClient _http;
     private readonly HttpMessageInvoker _toSidecar = new(new SocketsHttpHandler
     {
@@ -47,7 +48,13 @@ public sealed class WorkbenchServer : IAsyncDisposable
     {
         _svc = svc;
         Sidecar = new FlowMapSidecar(svc);
-        _http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.All, ConnectTimeout = TimeSpan.FromSeconds(15) })
+        _http = new HttpClient(new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.All,
+            AllowAutoRedirect = false,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        })
         {
             Timeout = TimeSpan.FromSeconds(30),
         };
@@ -164,7 +171,8 @@ public sealed class WorkbenchServer : IAsyncDisposable
         });
         if (Directory.Exists(WbDir))
         {
-            var files = new PhysicalFileProvider(WbDir);
+            _wbFiles?.Dispose();
+            var files = _wbFiles = new PhysicalFileProvider(WbDir);
             var types = new FileExtensionContentTypeProvider();
             foreach (var (ext, type) in new[] { (".js", "text/javascript"), (".mjs", "text/javascript"), (".wasm", "application/wasm"), (".map", "application/json"), (".webmanifest", "application/manifest+json") })
                 types.Mappings[ext] = type;
@@ -206,6 +214,15 @@ public sealed class WorkbenchServer : IAsyncDisposable
         app.MapGet("/api/kvp/depth", DepthAsync);
         app.MapGet("/api/kvp/liquidity", LiquidityAsync);
         app.Map("/api/kvp/stream", StreamAsync);
+
+        // ---- salud local: respondida directo por KVP sin arrancar el sidecar Python (evita el bucle de 4 s)
+        app.MapGet("/api/health", ctx => Json(ctx, new
+        {
+            ok = true,
+            host = TradingHub.Common.Product.Name,
+            version = AppVersion,
+            sidecar = Sidecar.Available ? (Sidecar.Running ? "running" : "idle") : "unavailable",
+        }, noStore: true));
 
         // ---- el resto (/api/… y /ws) es del motor del mapa de calor de FlowMap
         app.Map("/ws", ToSidecarAsync);
@@ -407,7 +424,7 @@ public sealed class WorkbenchServer : IAsyncDisposable
         }
 
         var target = PublicTarget(ctx.Request.RouteValues["target"]?.ToString() ?? "", ctx.Request.QueryString.Value ?? "");
-        if (target == null)
+        if (target == null || !await IsPublicHostResolvedAsync(target, ctx.RequestAborted).ConfigureAwait(false))
         {
             await Error(ctx, 400, "bad_target", "Solo direcciones públicas http(s)");
             return;
@@ -425,8 +442,28 @@ public sealed class WorkbenchServer : IAsyncDisposable
         using var req = new HttpRequestMessage(new HttpMethod(ctx.Request.Method), target);
         if (ctx.Request.Method == "POST")
         {
-            var ms = new MemoryStream();
-            await ctx.Request.Body.CopyToAsync(ms);
+            const int maxPostBytes = 8 * 1024 * 1024;
+            if (ctx.Request.ContentLength is > maxPostBytes)
+            {
+                await Error(ctx, 413, "payload_too_large", "El cuerpo supera el límite de 8 MB");
+                return;
+            }
+
+            using var ms = new MemoryStream();
+            var buf = new byte[16384];
+            int total = 0, read;
+            while ((read = await ctx.Request.Body.ReadAsync(buf, ctx.RequestAborted).ConfigureAwait(false)) > 0)
+            {
+                total += read;
+                if (total > maxPostBytes)
+                {
+                    await Error(ctx, 413, "payload_too_large", "El cuerpo supera el límite de 8 MB");
+                    return;
+                }
+
+                ms.Write(buf, 0, read);
+            }
+
             req.Content = new ByteArrayContent(ms.ToArray());
             if (ctx.Request.ContentType is { } ct) req.Content.Headers.TryAddWithoutValidation("Content-Type", ct);
         }
@@ -453,6 +490,55 @@ public sealed class WorkbenchServer : IAsyncDisposable
         }
     }
 
+    /// <summary>True si la IP es pública (bloquea loopback, privadas, link-local, CGNAT, ULA, multicast e IPv4-mapped).</summary>
+    public static bool IsPublicIp(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.Equals(IPAddress.IPv6None)) return false;
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            if (b[0] == 0 || b[0] == 10 || b[0] == 127) return false;
+            if (b[0] == 100 && b[1] >= 64 && b[1] < 128) return false; // CGNAT 100.64.0.0/10
+            if (b[0] == 169 && b[1] == 254) return false; // link-local
+            if (b[0] == 172 && b[1] >= 16 && b[1] < 32) return false;
+            if (b[0] == 192 && b[1] == 168) return false;
+            if (b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2)) return false;
+            if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return false; // benchmark
+            if (b[0] >= 224) return false; // multicast / reserved
+            return true;
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast || ip.IsIPv6Teredo) return false;
+            var b = ip.GetAddressBytes();
+            if ((b[0] & 0xFE) == 0xFC) return false; // ULA fc00::/7
+            return true;
+        }
+
+        return false;
+    }
+
+    private static async Task<bool> IsPublicHostResolvedAsync(Uri u, CancellationToken ct)
+    {
+        string host = u.Host.Trim('[', ']');
+        if (IPAddress.TryParse(host, out var literal)) return IsPublicIp(literal);
+        try
+        {
+            var addrs = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            if (addrs.Length == 0) return false;
+            foreach (var ip in addrs)
+                if (!IsPublicIp(ip)) return false;
+            return true;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // si el proxy saliente resuelve DNS remotamente y DNS local falla, permitir solo nombres no locales ya validados por PublicTarget
+            return true;
+        }
+    }
+
     /// <summary>La dirección pedida, si es pública (nada de la red local).</summary>
     public static Uri? PublicTarget(string raw, string query)
     {
@@ -465,12 +551,7 @@ public sealed class WorkbenchServer : IAsyncDisposable
         string host = u.Host.ToLowerInvariant().TrimEnd('.');
         if (host.Length == 0 || host == "localhost" || host.EndsWith(".localhost") || host.EndsWith(".local") || host.EndsWith(".internal") || host.EndsWith(".lan")) return null;
         if (IPAddress.TryParse(host.Trim('[', ']'), out var ip))
-        {
-            if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal) return null;
-            var b = ip.GetAddressBytes();
-            if (ip.AddressFamily == AddressFamily.InterNetwork && (b[0] == 10 || b[0] == 127 || b[0] == 0 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || b[0] >= 224))
-                return null;
-        }
+            if (!IsPublicIp(ip)) return null;
 
         return u;
     }
@@ -571,19 +652,50 @@ public sealed class WorkbenchServer : IAsyncDisposable
     {
         string feed = Q(ctx, "feed"), symbol = Q(ctx, "symbol");
         int limit = int.TryParse(Q(ctx, "limit"), out var l) ? Math.Clamp(l, 1, 100_000) : 500;
-        var rows = await OnUi(() =>
+        var data = await OnUi(() => Find(feed, symbol)).ConfigureAwait(false);
+        if (data == null)
         {
-            var d = Find(feed, symbol);
-            if (d == null) return null;
-            var s = d.Trades;
-            int from = Math.Max(0, s.Count - limit);
-            var res = new List<object[]>(s.Count - from);
-            for (int i = from; i < s.Count; i++)
-                res.Add(new object[] { (s.GetTimeTicks(i) - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond, s.GetPrice(i), s.GetVolume(i), s.GetSide(i) == TradeSide.Buy ? "b" : "s" });
-            return res;
-        });
-        if (rows == null) await Error(ctx, 404, "not_open", "Ese instrumento no está abierto en KVP (abrilo en un gráfico o usá /api/kvp/stream)");
-        else await Json(ctx, rows, noStore: true);
+            await Error(ctx, 404, "not_open", "Ese instrumento no está abierto en KVP (abrilo en un gráfico o usá /api/kvp/stream)").ConfigureAwait(false);
+            return;
+        }
+
+        // lectura directa sin bloquear el hilo de UI ni asignar 100k arreglos object[]
+        var s = data.Trades;
+        var inst = data.Instrument;
+        long gen = s.Generation;
+        int count = s.Count;
+        int from = Math.Max(0, count - limit);
+        using var ms = new MemoryStream(Math.Min(count - from, 4096) * 32 + 64);
+        using (var w = new Utf8JsonWriter(ms))
+        {
+            w.WriteStartArray();
+            for (int i = from; i < count; i++)
+            {
+                if (s.Generation != gen || i >= s.Count) break;
+                try
+                {
+                    s.ReadAt(i, out _, out long timeTicks, out long priceTicks, out decimal volume, out TradeSide side);
+                    if (s.Generation != gen) break;
+                    w.WriteStartArray();
+                    w.WriteNumberValue((timeTicks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond);
+                    w.WriteNumberValue(inst.FromTicks(priceTicks));
+                    w.WriteNumberValue(volume);
+                    w.WriteStringValue(side == TradeSide.Buy ? "b" : "s");
+                    w.WriteEndArray();
+                }
+                catch (Exception ex) when (ex is IndexOutOfRangeException or InvalidOperationException)
+                {
+                    break;
+                }
+            }
+
+            w.WriteEndArray();
+        }
+
+        ctx.Response.ContentType = "application/json; charset=utf-8";
+        ctx.Response.Headers.CacheControl = "no-store";
+        ms.Position = 0;
+        await ms.CopyToAsync(ctx.Response.Body, ctx.RequestAborted).ConfigureAwait(false);
     }
 
     /// <summary>GET /api/kvp/depth?feed=&amp;symbol=&amp;levels= → {time, bids:[[precio, tamaño]…], asks:[…]}.</summary>
@@ -664,26 +776,38 @@ public sealed class WorkbenchServer : IAsyncDisposable
             return;
         }
 
-        using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
         var inst2 = resolved.Instrument;
+        const int maxQueue = 2048;
         var queue = new System.Collections.Concurrent.ConcurrentQueue<object[]>();
+        int queueCount = 0;
         DepthSnapshot? book = null;
         void OnTrades(int start, int count)
         {
             var s = resolved.Trades;
-            for (int i = start; i < start + count && i < s.Count; i++)
-                queue.Enqueue(new object[] { (s.GetTimeTicks(i) - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond, s.GetPrice(i), s.GetVolume(i), s.GetSide(i) == TradeSide.Buy ? "b" : "s" });
+            int end = Math.Min(start + count, s.Count);
+            int first = end - start > maxQueue ? end - maxQueue : start;
+            for (int i = first; i < end; i++)
+            {
+                s.ReadAt(i, out _, out long timeTicks, out long priceTicks, out decimal volume, out TradeSide side);
+                while (Volatile.Read(ref queueCount) >= maxQueue && queue.TryDequeue(out _))
+                    Interlocked.Decrement(ref queueCount);
+                queue.Enqueue(new object[] { (timeTicks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond, inst2.FromTicks(priceTicks), volume, side == TradeSide.Buy ? "b" : "s" });
+                Interlocked.Increment(ref queueCount);
+            }
         }
 
         void OnDepth(DepthUpdate u) => Volatile.Write(ref book, u.Snapshot);
-        await OnUi(() =>
-        {
-            resolved.TradesAppended += OnTrades;
-            resolved.DepthUpdated += OnDepth;
-            return true;
-        });
+        bool subscribed = false;
         try
         {
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+            await OnUi(() =>
+            {
+                resolved.TradesAppended += OnTrades;
+                resolved.DepthUpdated += OnDepth;
+                subscribed = true;
+                return true;
+            });
             var ct = ctx.RequestAborted;
             var recv = Task.Run(async () =>
             {
@@ -698,7 +822,11 @@ public sealed class WorkbenchServer : IAsyncDisposable
             {
                 await Task.Delay(250, ct);
                 var batch = new List<object[]>();
-                while (queue.TryDequeue(out var t) && batch.Count < 5000) batch.Add(t);
+                while (batch.Count < maxQueue && queue.TryDequeue(out var t))
+                {
+                    Interlocked.Decrement(ref queueCount);
+                    batch.Add(t);
+                }
                 if (batch.Count > 0) await Send(ws, new { type = "trades", symbol = inst2.Symbol, data = batch }, ct);
                 if (Interlocked.Exchange(ref book, null) is { } b) await Send(ws, new { type = "book", symbol = inst2.Symbol, book = BookJson(inst2, b, 200) }, ct);
             }
@@ -711,8 +839,13 @@ public sealed class WorkbenchServer : IAsyncDisposable
         {
             Ui(() =>
             {
-                resolved.TradesAppended -= OnTrades;
-                resolved.DepthUpdated -= OnDepth;
+                if (subscribed)
+                {
+                    resolved.TradesAppended -= OnTrades;
+                    resolved.DepthUpdated -= OnDepth;
+                }
+
+                _svc.Hub.Release(resolved);
             });
         }
     }
@@ -737,6 +870,8 @@ public sealed class WorkbenchServer : IAsyncDisposable
             }
         }
 
+        _wbFiles?.Dispose();
+        _wbFiles = null;
         _http.Dispose();
         _toSidecar.Dispose();
     }

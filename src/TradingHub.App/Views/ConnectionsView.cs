@@ -36,7 +36,18 @@ internal sealed class ConnectionsView : UserControl, IPage
         _status = status;
         Content = Build();
         FillList();
-        _svc.Connections.Changed += FillList;
+        Action onChanged = () =>
+        {
+            if (Dispatcher.UIThread.CheckAccess()) FillList();
+            else Dispatcher.UIThread.Post(FillList);
+        };
+        _svc.Connections.Changed += onChanged;
+        DetachedFromVisualTree += (_, _) => _svc.Connections.Changed -= onChanged;
+        AttachedToVisualTree += (_, _) =>
+        {
+            _svc.Connections.Changed -= onChanged;
+            _svc.Connections.Changed += onChanged;
+        };
     }
 
     public void OnShown() => FillList();

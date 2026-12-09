@@ -12,6 +12,7 @@ using Xunit;
 
 namespace TradingHub.Tests;
 
+[Collection("StaticState")]
 public class VolumeProfileRowsTests
 {
     private static readonly Instrument Btc = new() { Symbol = "BTCUSDT", FeedId = "test", TickSize = 0.1m, VolumeStep = 0.001m };
@@ -134,6 +135,7 @@ public class VolumeProfileRowsTests
             }
 
             var first = Run();
+            ResultCache.Flush();
             Assert.True(Directory.EnumerateFiles(root, "*.cache").Any(), "se guardó en disco");
             // «reabrir»: sin nada en memoria
             var mem = (System.Collections.IDictionary)typeof(SessionVolumeProfile).GetField("DoneCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;

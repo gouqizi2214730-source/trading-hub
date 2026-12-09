@@ -16,7 +16,7 @@ namespace TradingHub.App.Services;
 public static class AppLocation
 {
     private const string ScriptsFile = "carpetas.json";
-    private static readonly string[] MarketFolders = { "Ticks", "Klines", "TicksCompact", "IndicatorCache", "Liquidez" };
+    private static readonly string[] MarketFolders = { "Ticks", "Klines", "TicksCompact", "IndicatorCache", "Liquidez", "Derivados", "Options" };
 
     private sealed class Pointer
     {
@@ -40,22 +40,12 @@ public static class AppLocation
 
     private static bool Inside(string child, string parent) => Norm(child).StartsWith(Norm(parent) + Path.DirectorySeparatorChar, Cmp);
 
-    private static Pointer ReadPointer()
-    {
-        try
-        {
-            return File.Exists(Product.LocationFile) ? JsonSerializer.Deserialize<Pointer>(File.ReadAllText(Product.LocationFile)) ?? new Pointer() : new Pointer();
-        }
-        catch
-        {
-            return new Pointer();
-        }
-    }
+    private static Pointer ReadPointer() =>
+        TradingHub.Common.AtomicFile.TryReadWithBackup(Product.LocationFile, static txt => JsonSerializer.Deserialize<Pointer>(txt)) ?? new Pointer();
 
     private static void WritePointer(Pointer p)
     {
-        Directory.CreateDirectory(Product.DefaultAppData);
-        File.WriteAllText(Product.LocationFile, JsonSerializer.Serialize(p, new JsonSerializerOptions { WriteIndented = true }));
+        TradingHub.Common.AtomicFile.WriteAllText(Product.LocationFile, JsonSerializer.Serialize(p, new JsonSerializerOptions { WriteIndented = true }), keepBackup: true);
     }
 
     /// <summary>La carpeta de la app se movió (no está en la ubicación de siempre).</summary>
@@ -70,25 +60,12 @@ public static class AppLocation
     // estáticos el orden de arranque dejaba una de las dos a medio hacer y la app se cerraba antes de abrir la ventana
     private static ScriptFolders? _scripts;
 
-    private static ScriptFolders LoadScripts()
-    {
-        try
-        {
-            var path = Path.Combine(AppPaths.Root, ScriptsFile);
-            if (File.Exists(path)) return JsonSerializer.Deserialize<ScriptFolders>(File.ReadAllText(path)) ?? new ScriptFolders();
-        }
-        catch
-        {
-            // archivo dañado: las de siempre
-        }
-
-        return new ScriptFolders();
-    }
+    private static ScriptFolders LoadScripts() =>
+        TradingHub.Common.AtomicFile.TryReadWithBackup(Path.Combine(AppPaths.Root, ScriptsFile), static txt => JsonSerializer.Deserialize<ScriptFolders>(txt)) ?? new ScriptFolders();
 
     private static void SaveScripts(ScriptFolders s)
     {
-        Directory.CreateDirectory(AppPaths.Root);
-        File.WriteAllText(Path.Combine(AppPaths.Root, ScriptsFile), JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true }));
+        TradingHub.Common.AtomicFile.WriteAllText(Path.Combine(AppPaths.Root, ScriptsFile), JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true }), keepBackup: true);
     }
 
     /// <summary>Por qué no se puede usar <paramref name="target"/> en lugar de <paramref name="current"/> (null si se puede).</summary>

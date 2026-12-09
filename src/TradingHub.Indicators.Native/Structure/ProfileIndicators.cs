@@ -81,7 +81,7 @@ public class ValueAreaReversion : SceneIndicator
 
     [Display(Name = "Señales con la sesión anterior", GroupName = "Señales", Order = 10)] public bool PrevSession { get; set; } = true;
     [Display(Name = "Señales con la sesión en formación", GroupName = "Señales", Order = 11)] public bool CurrentSession { get; set; }
-    [Display(Name = "Velas como máximo después de salir", GroupName = "Señales", Order = 12)] [Range(1, 100)] public int MaxBars { get; set; } = 10;
+    [Display(Name = "Velas como máximo después de salir", GroupName = "Señales", Order = 12)] [Range(1, 100)] public new int MaxBars { get; set; } = 10;
     [Display(Name = "Filas del perfil", GroupName = "Perfil", Order = 20)] [Range(10, 400)] public int Rows { get; set; } = 60;
     [Display(Name = "Área de valor (%)", GroupName = "Perfil", Order = 21)] [Range(10, 99)] public int ValueArea { get; set; } = 70;
     [Display(Name = "Pintar las velas de la reversión", GroupName = "Dibujo", Order = 30)] public bool ColorBars { get; set; } = true;

@@ -11,6 +11,7 @@ namespace TradingHub.App.Services;
 public static class InstrumentCatalog
 {
     private sealed record Row(string Symbol, string FeedId, string Exchange, decimal TickSize, decimal VolumeStep, decimal PointValue, string BaseAsset, string QuoteAsset, string Description);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IReadOnlyList<Instrument>> MemoryCache = new(StringComparer.Ordinal);
 
     private static string Dir => Path.Combine(AppPaths.Root, "Instrumentos");
 
@@ -82,13 +83,11 @@ public static class InstrumentCatalog
 
     private static void Save(string profileId, IReadOnlyList<Instrument> list)
     {
+        MemoryCache[profileId] = list;
         try
         {
-            Directory.CreateDirectory(Dir);
             var rows = list.Select(i => new Row(i.Symbol, i.FeedId, i.Exchange, i.TickSize, i.VolumeStep, i.PointValue, i.BaseAsset, i.QuoteAsset, i.Description)).ToList();
-            var tmp = FileFor(profileId) + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(rows));
-            File.Move(tmp, FileFor(profileId), overwrite: true);
+            TradingHub.Common.AtomicFile.WriteAllText(FileFor(profileId), JsonSerializer.Serialize(rows));
         }
         catch
         {
@@ -98,16 +97,19 @@ public static class InstrumentCatalog
 
     public static IReadOnlyList<Instrument> Read(string profileId)
     {
+        if (MemoryCache.TryGetValue(profileId, out var cached)) return cached;
         try
         {
             var path = FileFor(profileId);
             if (!File.Exists(path)) return Array.Empty<Instrument>();
             var rows = JsonSerializer.Deserialize<List<Row>>(File.ReadAllText(path)) ?? new List<Row>();
-            return rows.Select(r => new Instrument
+            var list = rows.Select(r => new Instrument
             {
                 Symbol = r.Symbol, FeedId = r.FeedId, Exchange = r.Exchange, TickSize = r.TickSize, VolumeStep = r.VolumeStep, PointValue = r.PointValue,
                 BaseAsset = r.BaseAsset, QuoteAsset = r.QuoteAsset, Description = r.Description,
             }).ToList();
+            MemoryCache[profileId] = list;
+            return list;
         }
         catch
         {

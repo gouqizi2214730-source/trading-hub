@@ -20,7 +20,7 @@ public static class Product
     /// </summary>
     public static void MigrateFolders()
     {
-        if (Name == UpstreamName) return;
+        if (string.Equals(Name, UpstreamName, StringComparison.Ordinal)) return;
         foreach (var baseDir in new[] { Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments) })
         {
             try

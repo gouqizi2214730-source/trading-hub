@@ -268,6 +268,7 @@ public sealed class ConnectionManager
 {
     private static readonly string FilePath = Path.Combine(AppPaths.Root, "connections.json");
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
+    private readonly object _feedsLock = new();
     private readonly Dictionary<string, IMarketDataFeed> _feeds = new();
 
     public List<ConnectionProfile> Profiles { get; } = new();
@@ -302,8 +303,8 @@ public sealed class ConnectionManager
     {
         try
         {
-            if (File.Exists(FilePath))
-                Profiles.AddRange(JsonSerializer.Deserialize<List<ConnectionProfile>>(File.ReadAllText(FilePath), Json) ?? new());
+            var loaded = TradingHub.Common.AtomicFile.TryReadWithBackup(FilePath, static txt => JsonSerializer.Deserialize<List<ConnectionProfile>>(txt, Json));
+            if (loaded != null) Profiles.AddRange(loaded);
         }
         catch (Exception ex)
         {
@@ -313,8 +314,7 @@ public sealed class ConnectionManager
 
     public void Save()
     {
-        Directory.CreateDirectory(AppPaths.Root);
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(Profiles, Json));
+        TradingHub.Common.AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(Profiles, Json), keepBackup: true);
         Changed?.Invoke();
     }
 
@@ -341,7 +341,9 @@ public sealed class ConnectionManager
     {
         // Rithmic: el mismo feed vuelve a entrar con los datos nuevos. Descartarlo dejaba la sesión vieja andando
         // en los gráficos abiertos y la nueva le cortaba la conexión (Rithmic deja una sola sesión por usuario).
-        if (p.IsRithmic && _feeds.TryGetValue(p.Id, out var existing) && existing is RithmicFeed rf)
+        IMarketDataFeed? existing;
+        lock (_feedsLock) _feeds.TryGetValue(p.Id, out existing);
+        if (p.IsRithmic && existing is RithmicFeed rf)
         {
             rf.Reconfigure(RithmicSettingsOf(p));
             Reconfigured?.Invoke(p);
@@ -356,9 +358,15 @@ public sealed class ConnectionManager
             return;
         }
 
-        if (_feeds.Remove(p.Id, out var f))
+        IMarketDataFeed? removed = null;
+        lock (_feedsLock)
         {
-            try { f.Dispose(); }
+            if (_feeds.Remove(p.Id, out var f)) removed = f;
+        }
+
+        if (removed != null)
+        {
+            try { removed.Dispose(); }
             catch { /* ignorar */ }
         }
 
@@ -368,26 +376,29 @@ public sealed class ConnectionManager
     public IMarketDataFeed GetFeed(string profileId)
     {
         var p = Find(profileId) ?? throw new KeyNotFoundException($"No existe la conexión {profileId}");
-        if (_feeds.TryGetValue(p.Id, out var f)) return f;
-        f = p.Kind switch
+        lock (_feedsLock)
         {
-            ConnectionKind.Simulator => new SimulatedFeed(),
-            ConnectionKind.BinanceFutures => new BinanceFeed(futures: true),
-            ConnectionKind.BinanceSpot => new BinanceFeed(futures: false),
-            ConnectionKind.Bybit => new BybitFeed(),
-            ConnectionKind.Rithmic or ConnectionKind.AmpFutures => new RithmicFeed(RithmicSettingsOf(p)),
-            ConnectionKind.Tradovate => TradovateFeedOf(p),
-            ConnectionKind.CTrader => CTraderFeedOf(p),
-            ConnectionKind.Oanda => new TradingHub.Feeds.Oanda.OandaFeed(OandaSettingsOf(p)),
-            ConnectionKind.Alpaca => new TradingHub.Feeds.Alpaca.AlpacaFeed(AlpacaSettingsOf(p)),
-            ConnectionKind.Databento => throw new NotSupportedException("Databento no da datos en vivo: se usa desde Datos para bajar historia de futuros."),
-            ConnectionKind.OptionsData or ConnectionKind.EtfFlows => throw new NotSupportedException("Esta conexión da datos a los indicadores (opciones o ETF), no un mercado para gráficos."),
-            ConnectionKind.Longbridge => LongbridgeFeedOf(p),
-            ConnectionKind.Aggregate => AggregateFeedOf(p),
-            _ => throw new NotSupportedException("Interactive Brokers todavía no da datos en Trading Hub (solo prueba de conexión)."),
-        };
-        _feeds[p.Id] = f;
-        return f;
+            if (_feeds.TryGetValue(p.Id, out var f)) return f;
+            f = p.Kind switch
+            {
+                ConnectionKind.Simulator => new SimulatedFeed(),
+                ConnectionKind.BinanceFutures => new BinanceFeed(futures: true),
+                ConnectionKind.BinanceSpot => new BinanceFeed(futures: false),
+                ConnectionKind.Bybit => new BybitFeed(),
+                ConnectionKind.Rithmic or ConnectionKind.AmpFutures => new RithmicFeed(RithmicSettingsOf(p)),
+                ConnectionKind.Tradovate => TradovateFeedOf(p),
+                ConnectionKind.CTrader => CTraderFeedOf(p),
+                ConnectionKind.Oanda => new TradingHub.Feeds.Oanda.OandaFeed(OandaSettingsOf(p)),
+                ConnectionKind.Alpaca => new TradingHub.Feeds.Alpaca.AlpacaFeed(AlpacaSettingsOf(p)),
+                ConnectionKind.Databento => throw new NotSupportedException("Databento no da datos en vivo: se usa desde Datos para bajar historia de futuros."),
+                ConnectionKind.OptionsData or ConnectionKind.EtfFlows => throw new NotSupportedException("Esta conexión da datos a los indicadores (opciones o ETF), no un mercado para gráficos."),
+                ConnectionKind.Longbridge => LongbridgeFeedOf(p),
+                ConnectionKind.Aggregate => AggregateFeedOf(p),
+                _ => throw new NotSupportedException("Interactive Brokers todavía no da datos en Trading Hub (solo prueba de conexión)."),
+            };
+            _feeds[p.Id] = f;
+            return f;
+        }
     }
 
     public RithmicSettings RithmicSettingsOf(ConnectionProfile p) => new()
@@ -604,7 +615,7 @@ public sealed class ConnectionManager
                 case ConnectionKind.BinanceFutures:
                 case ConnectionKind.BinanceSpot:
                 {
-                    var feed = new BinanceFeed(p.Kind == ConnectionKind.BinanceFutures);
+                    using var feed = new BinanceFeed(p.Kind == ConnectionKind.BinanceFutures);
                     var inst = await feed.GetInstrumentsAsync(ct);
                     using var acc = new BinanceAccountClient(BinanceSettingsOf(p));
                     var (ok, msg) = await acc.TestAsync(ct);
@@ -612,7 +623,8 @@ public sealed class ConnectionManager
                 }
                 case ConnectionKind.Bybit:
                 {
-                    var inst = await new BybitFeed().GetInstrumentsAsync(ct);
+                    using var feed = new BybitFeed();
+                    var inst = await feed.GetInstrumentsAsync(ct);
                     if (string.IsNullOrWhiteSpace(p.ApiKey)) return (true, $"{inst.Count} perpetuos disponibles (datos públicos). Sin API key: solo datos.");
                     using var acc = new TradingHub.Feeds.Bybit.BybitAccountClient(BybitSettingsOf(p));
                     var (ok, msg) = await acc.TestAsync(ct);
@@ -688,13 +700,19 @@ public sealed class ConnectionManager
 
     public void DisposeAll()
     {
-        foreach (var f in _feeds.Values)
+        IMarketDataFeed[] feeds;
+        lock (_feedsLock)
+        {
+            feeds = _feeds.Values.ToArray();
+            _feeds.Clear();
+        }
+
+        foreach (var f in feeds)
         {
             try { f.Dispose(); }
             catch { /* ignorar */ }
         }
 
-        _feeds.Clear();
         lock (_publicVenues)
         {
             foreach (var f in _publicVenues.Values)

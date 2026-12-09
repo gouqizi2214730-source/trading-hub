@@ -64,10 +64,13 @@ public sealed class MarketContextTracker
     /// <summary>Percentiles de volatilidad (del último mes) hasta el que es baja y desde el que es alta.</summary>
     public const double LowVolatility = 33, HighVolatility = 67;
     private const int RankHours = 30 * 24;
+    private const int CloseWindow = 25;
 
     private readonly bool _coarse;
-    private readonly List<decimal> _closes = new(); // cierres por hora (o por vela si son de una hora o más)
-    private readonly Queue<double> _history = new(); // volatilidad de 24 horas tomada una vez por hora (30 días)
+    private readonly decimal[] _closes = new decimal[CloseWindow]; // búfer circular de cierres por hora (cero RemoveAt(0))
+    private int _closeHead, _closeCount;
+    private readonly double[] _history = new double[RankHours]; // búfer circular de volatilidades (30 días)
+    private int _histHead, _histCount;
     private long _hour = long.MinValue;
 
     public MarketContextTracker(bool coarse = false) => _coarse = coarse;
@@ -128,13 +131,28 @@ public sealed class MarketContextTracker
         if (bucket != long.MinValue) Add(new DateTime(bucket, DateTimeKind.Utc), close);
     }
 
+    private void PushClose(decimal close)
+    {
+        if (_closeCount < CloseWindow)
+        {
+            _closes[(_closeHead + _closeCount) % CloseWindow] = close;
+            _closeCount++;
+        }
+        else
+        {
+            _closes[_closeHead] = close;
+            _closeHead = (_closeHead + 1) % CloseWindow;
+        }
+    }
+
+    private decimal CloseAt(int idx) => _closes[(_closeHead + idx) % CloseWindow];
+
     /// <summary>Suma una vela cerrada.</summary>
     public void Add(DateTime time, decimal close)
     {
         if (_coarse)
         {
-            _closes.Add(close);
-            if (_closes.Count > 25) _closes.RemoveAt(0);
+            PushClose(close);
             Recompute(sample: true);
             return;
         }
@@ -144,21 +162,20 @@ public sealed class MarketContextTracker
         {
             // hora nueva: la anterior quedó cerrada (se guarda su volatilidad para el percentil)
             bool sample = _hour != long.MinValue;
-            _closes.Add(close);
+            PushClose(close);
             _hour = hour;
-            if (_closes.Count > 25) _closes.RemoveAt(0);
             Recompute(sample);
         }
-        else if (_closes.Count > 0)
+        else if (_closeCount > 0)
         {
-            _closes[^1] = close; // la última vela de la hora es su cierre
+            _closes[(_closeHead + _closeCount - 1) % CloseWindow] = close; // la última vela de la hora es su cierre
             Recompute(sample: false);
         }
     }
 
     private void Recompute(bool sample)
     {
-        if (_closes.Count < 7)
+        if (_closeCount < 7)
         {
             Trend = Volatility = VolatilityRank = Change = null;
             Direction = null;
@@ -168,38 +185,54 @@ public sealed class MarketContextTracker
         decimal path = 0;
         double sum = 0, sumSq = 0;
         int n = 0;
-        for (int i = 1; i < _closes.Count; i++)
+        decimal prev = CloseAt(0);
+        decimal first = prev;
+        for (int i = 1; i < _closeCount; i++)
         {
-            path += Math.Abs(_closes[i] - _closes[i - 1]);
-            if (_closes[i - 1] <= 0) continue;
-            double r = (double)((_closes[i] - _closes[i - 1]) / _closes[i - 1]);
-            sum += r;
-            sumSq += r * r;
-            n++;
+            decimal cur = CloseAt(i);
+            path += Math.Abs(cur - prev);
+            if (prev > 0)
+            {
+                double r = (double)((cur - prev) / prev);
+                sum += r;
+                sumSq += r * r;
+                n++;
+            }
+
+            prev = cur;
         }
 
-        Trend = path > 0 ? Math.Round((double)(Math.Abs(_closes[^1] - _closes[0]) / path), 4) : 0;
-        Direction = Math.Sign(_closes[^1] - _closes[0]);
-        Change = _closes[0] > 0 ? Math.Round((double)((_closes[^1] - _closes[0]) / _closes[0]) * 100, 3) : null;
+        decimal last = prev;
+        Trend = path > 0 ? Math.Round((double)(Math.Abs(last - first) / path), 4) : 0;
+        Direction = Math.Sign(last - first);
+        Change = first > 0 ? Math.Round((double)((last - first) / first) * 100, 3) : null;
         double vol = n > 1 ? Math.Sqrt(Math.Max(0, (sumSq - sum * sum / n) / (n - 1))) * 100 : 0;
         Volatility = Math.Round(vol, 5);
         if (sample)
         {
-            _history.Enqueue(vol);
-            if (_history.Count > RankHours) _history.Dequeue();
+            if (_histCount < RankHours)
+            {
+                _history[(_histHead + _histCount) % RankHours] = vol;
+                _histCount++;
+            }
+            else
+            {
+                _history[_histHead] = vol;
+                _histHead = (_histHead + 1) % RankHours;
+            }
         }
 
-        if (_history.Count < 24)
+        if (_histCount < 24)
         {
             VolatilityRank = null;
             return;
         }
 
         int below = 0;
-        foreach (var v in _history)
-            if (v < vol)
+        for (int i = 0; i < _histCount; i++)
+            if (_history[i] < vol)
                 below++;
-        VolatilityRank = Math.Round(100.0 * below / _history.Count, 1);
+        VolatilityRank = Math.Round(100.0 * below / _histCount, 1);
     }
 
     /// <summary>¿El filtro deja abrir una operación con este contexto? Sin datos para juzgar, no bloquea.</summary>

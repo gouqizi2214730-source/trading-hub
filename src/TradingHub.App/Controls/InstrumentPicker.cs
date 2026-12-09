@@ -35,8 +35,8 @@ public sealed class InstrumentPicker : Button
     private readonly TextBlock _hint = new() { Classes = { "faint", "small" } };
     private readonly Flyout _flyout;
 
-    private static readonly Dictionary<string, IReadOnlyList<Instrument>> InstrumentCache = new();
-    private static readonly Dictionary<string, (DateTime At, IReadOnlyDictionary<string, TickerStats> Stats)> StatsCache = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IReadOnlyList<Instrument>> InstrumentCache = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, IReadOnlyDictionary<string, TickerStats> Stats)> StatsCache = new();
     private string _profileId = "";
     private string _filterQuote = "";
     private bool _favoritesOnly;
@@ -346,8 +346,8 @@ public sealed class InstrumentPicker : Button
         }
         else
         {
-            InstrumentCache.Remove(profileId);
-            StatsCache.Remove(profileId);
+            InstrumentCache.TryRemove(profileId, out _);
+            StatsCache.TryRemove(profileId, out _);
         }
     }
 

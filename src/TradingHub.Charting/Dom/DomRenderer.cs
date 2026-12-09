@@ -15,7 +15,7 @@ namespace TradingHub.Charting.Dom;
 /// sesión, una barra con el spread y la liquidez de cada lado a 0,5 / 2 / 10 %, y al pasar el mouse la comparación con el
 /// otro lado a igual distancia (Mirror). El paso de las filas puede ser automático.
 /// </summary>
-public sealed class DomModel
+public sealed class DomModel : IDisposable
 {
     // operado por tick del instrumento (las filas se arman al dibujar: cambiar el paso no rehace nada)
     private readonly Dictionary<long, (decimal Bid, decimal Ask)> _sessionVolume = new();
@@ -25,20 +25,35 @@ public sealed class DomModel
     // fotos del libro (por tick) para los cambios de la ventana
     private readonly Queue<(DateTime Time, Dictionary<long, decimal> Bids, Dictionary<long, decimal> Asks)> _book = new();
     private DateTime _lastBookTime;
+    private readonly Action<int, int> _onTradesAppended;
+    private readonly Action _onHistoryLoaded;
+    private bool _disposed;
 
     public DomModel(InstrumentData data, DomSettings? settings = null)
     {
         Data = data;
         Settings = settings ?? new DomSettings();
         AutoCenter = Settings.AutoCenter;
-        data.TradesAppended += (_, _) => UpdateVolume();
-        data.HistoryLoaded += () =>
+        _onTradesAppended = (_, _) => UpdateVolume();
+        _onHistoryLoaded = () =>
         {
             _sessionVolume.Clear();
             _processed = 0;
             UpdateVolume();
         };
+        data.TradesAppended += _onTradesAppended;
+        data.HistoryLoaded += _onHistoryLoaded;
         UpdateVolume();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Data.TradesAppended -= _onTradesAppended;
+        Data.HistoryLoaded -= _onHistoryLoaded;
+        _sessionVolume.Clear();
+        _book.Clear();
     }
 
     public InstrumentData Data { get; }
@@ -148,24 +163,60 @@ public sealed class DomModel
 }
 
 /// <summary>Dibuja el DOM.</summary>
-public sealed class DomRenderer
+public sealed class DomRenderer : IDisposable
 {
     private readonly SKPaint _fill = new() { IsAntialias = false };
     private readonly SKPaint _stroke = new() { IsAntialias = false, Style = SKPaintStyle.Stroke, StrokeWidth = 1 };
     private readonly SKPaint _text = new() { IsAntialias = true };
     private readonly List<(DomColumn Col, float X, float W)> _cols = new();
+    private readonly List<DomColumnSetting> _visibleCols = new(16);
+    private readonly Dictionary<long, decimal> _bids = new(256);
+    private readonly Dictionary<long, decimal> _asks = new(256);
+    private readonly Dictionary<long, decimal> _cumBid = new(256);
+    private readonly Dictionary<long, decimal> _cumAsk = new(256);
+    private readonly Dictionary<long, decimal> _change = new(128);
+    private readonly Dictionary<long, decimal> _oldB = new(256);
+    private readonly Dictionary<long, decimal> _oldA = new(256);
+    private readonly Dictionary<long, (decimal Bid, decimal Ask)> _recent = new(128);
+    private readonly Dictionary<long, (decimal Bid, decimal Ask)> _session = new(128);
+    private readonly Dictionary<long, string> _marks = new(16);
+    private readonly List<decimal> _sizes = new(128);
+    private long[] _keyBuf = new long[256];
+
+    private static readonly decimal[] DepthPctBands = { 0.5m, 2m, 10m };
+    private static readonly string[] LblBid = { "Bid", "B" };
+    private static readonly string[] LblPrice = { "Precio", "Prec.", "$" };
+    private static readonly string[] LblAsk = { "Ask", "A" };
+    private static readonly string[] LblVolume = { "Volumen", "Vol.", "V" };
+    private static readonly string[] LblDelta = { "Delta", "Δ" };
+    private static readonly string[] LblTradedBid = { "Vol. bid", "V.bid", "Vb" };
+    private static readonly string[] LblTradedAsk = { "Vol. ask", "V.ask", "Va" };
+    private static readonly string[] LblSize = { "Cantidad", "Cant.", "#" };
+    private static readonly string[] LblTotal = { "Total", "Tot.", "Σ" };
+    private static readonly string[] LblChanges = { "Cambios", "± libro", "±" };
+    private static readonly string[] LblRecent = { "Operado", "Oper.", "Op" };
 
     private float _width, _height, _headerH, _statsH, _rowH = 18;
     private long _topRow;
     private int _rows;
 
     private ChartTheme? _theme;
+    private bool _disposed;
 
     /// <summary>Colores (por defecto, la base del modo oscuro/claro de la app).</summary>
     public ChartTheme Theme
     {
         get => _theme ?? ChartTheme.Base;
         set => _theme = value;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _fill.Dispose();
+        _stroke.Dispose();
+        _text.Dispose();
     }
 
     /// <summary>Alto del encabezado (estadísticas + rótulos) en el último dibujo.</summary>
@@ -177,17 +228,17 @@ public sealed class DomRenderer
     /// <summary>Rótulos de cada columna, del más largo al más corto.</summary>
     public static string[] HeaderLabels(DomColumn c) => c switch
     {
-        DomColumn.Bid => new[] { "Bid", "B" },
-        DomColumn.Price => new[] { "Precio", "Prec.", "$" },
-        DomColumn.Ask => new[] { "Ask", "A" },
-        DomColumn.Volume => new[] { "Volumen", "Vol.", "V" },
-        DomColumn.Delta => new[] { "Delta", "Δ" },
-        DomColumn.TradedBid => new[] { "Vol. bid", "V.bid", "Vb" },
-        DomColumn.TradedAsk => new[] { "Vol. ask", "V.ask", "Va" },
-        DomColumn.Size => new[] { "Cantidad", "Cant.", "#" },
-        DomColumn.Total => new[] { "Total", "Tot.", "Σ" },
-        DomColumn.Changes => new[] { "Cambios", "± libro", "±" },
-        DomColumn.Recent => new[] { "Operado", "Oper.", "Op" },
+        DomColumn.Bid => LblBid,
+        DomColumn.Price => LblPrice,
+        DomColumn.Ask => LblAsk,
+        DomColumn.Volume => LblVolume,
+        DomColumn.Delta => LblDelta,
+        DomColumn.TradedBid => LblTradedBid,
+        DomColumn.TradedAsk => LblTradedAsk,
+        DomColumn.Size => LblSize,
+        DomColumn.Total => LblTotal,
+        DomColumn.Changes => LblChanges,
+        DomColumn.Recent => LblRecent,
         _ => new[] { c.ToString() },
     };
 
@@ -207,16 +258,30 @@ public sealed class DomRenderer
     private void ComputeColumns(DomSettings s, float width, float priceMin = 0)
     {
         _cols.Clear();
-        var visible = s.Columns.Where(c => c.Visible && c.Column is not (DomColumn.BuyOrders or DomColumn.SellOrders)).ToList();
-        if (visible.Count == 0) visible.Add(new DomColumnSetting { Column = DomColumn.Price });
-        double total = visible.Sum(c => Math.Max(0.1, c.Width));
-        var price = visible.FirstOrDefault(c => c.Column == DomColumn.Price);
+        _visibleCols.Clear();
+        for (int i = 0; i < s.Columns.Count; i++)
+        {
+            var c = s.Columns[i];
+            if (c.Visible && c.Column is not (DomColumn.BuyOrders or DomColumn.SellOrders)) _visibleCols.Add(c);
+        }
+
+        if (_visibleCols.Count == 0) _visibleCols.Add(new DomColumnSetting { Column = DomColumn.Price });
+        double total = 0;
+        DomColumnSetting? price = null;
+        for (int i = 0; i < _visibleCols.Count; i++)
+        {
+            var c = _visibleCols[i];
+            total += Math.Max(0.1, c.Width);
+            if (price == null && c.Column == DomColumn.Price) price = c;
+        }
+
         float priceW = price != null ? (float)(width * Math.Max(0.1, price.Width) / total) : 0;
-        bool reserve = price != null && visible.Count > 1 && priceW < priceMin && width > priceMin * 1.3f;
+        bool reserve = price != null && _visibleCols.Count > 1 && priceW < priceMin && width > priceMin * 1.3f;
         double others = total - (price != null ? Math.Max(0.1, price.Width) : 0);
         float x = 0;
-        foreach (var c in visible)
+        for (int i = 0; i < _visibleCols.Count; i++)
         {
+            var c = _visibleCols[i];
             float w = !reserve
                 ? (float)(width * Math.Max(0.1, c.Width) / total)
                 : c.Column == DomColumn.Price ? priceMin : (float)((width - priceMin) * Math.Max(0.1, c.Width) / Math.Max(0.1, others));
@@ -260,6 +325,7 @@ public sealed class DomRenderer
 
     public void Render(SKCanvas canvas, DomModel dom, float width, float height, float? mouseY = null)
     {
+        if (_disposed) return;
         var s = dom.Settings;
         _width = width;
         _height = height;
@@ -319,43 +385,75 @@ public sealed class DomRenderer
         _topRow = center + _rows / 2;
         long bottomRow = _topRow - drawRows + 1;
 
-        // libro por fila
-        var bids = new Dictionary<long, decimal>();
-        var asks = new Dictionary<long, decimal>();
-        foreach (var l in book.Bids) bids[dom.RowOf(l.PriceTicks)] = bids.GetValueOrDefault(dom.RowOf(l.PriceTicks)) + l.Size;
-        foreach (var l in book.Asks) asks[dom.RowOf(l.PriceTicks)] = asks.GetValueOrDefault(dom.RowOf(l.PriceTicks)) + l.Size;
+        // libro por fila (reutilizando buffers de instancia sin asignaciones por cuadro)
+        var bids = _bids;
+        var asks = _asks;
+        bids.Clear();
+        asks.Clear();
+        foreach (var l in book.Bids)
+        {
+            long rr = dom.RowOf(l.PriceTicks);
+            bids[rr] = bids.GetValueOrDefault(rr) + l.Size;
+        }
+        foreach (var l in book.Asks)
+        {
+            long rr = dom.RowOf(l.PriceTicks);
+            asks[rr] = asks.GetValueOrDefault(rr) + l.Size;
+        }
         long bestBidRow = book.HasBid ? dom.RowOf(book.BestBidTicks) : long.MinValue;
         long bestAskRow = book.HasAsk ? dom.RowOf(book.BestAskTicks) : long.MaxValue;
         decimal mid = book.HasBid && book.HasAsk ? (inst.FromTicks(book.BestBidTicks) + inst.FromTicks(book.BestAskTicks)) / 2 : last;
 
-        // total acumulado desde el mejor precio de cada lado
-        var cumBid = new Dictionary<long, decimal>();
-        var cumAsk = new Dictionary<long, decimal>();
+        // total acumulado desde el mejor precio de cada lado (ordenamiento in-place sin LINQ)
+        var cumBid = _cumBid;
+        var cumAsk = _cumAsk;
+        cumBid.Clear();
+        cumAsk.Clear();
         {
+            if (_keyBuf.Length < Math.Max(bids.Count, asks.Count)) _keyBuf = new long[Math.Max(Math.Max(bids.Count, asks.Count), _keyBuf.Length * 2)];
+            int nb = 0;
+            foreach (var r in bids.Keys) if (r <= bestBidRow) _keyBuf[nb++] = r;
+            Array.Sort(_keyBuf, 0, nb);
             decimal acc = 0;
-            foreach (var r in bids.Keys.Where(r => r <= bestBidRow).OrderByDescending(r => r))
+            for (int k = nb - 1; k >= 0; k--)
             {
+                long r = _keyBuf[k];
                 acc += bids[r];
                 cumBid[r] = acc;
             }
 
+            int na = 0;
+            foreach (var r in asks.Keys) if (r >= bestAskRow) _keyBuf[na++] = r;
+            Array.Sort(_keyBuf, 0, na);
             acc = 0;
-            foreach (var r in asks.Keys.Where(r => r >= bestAskRow).OrderBy(r => r))
+            for (int k = 0; k < na; k++)
             {
+                long r = _keyBuf[k];
                 acc += asks[r];
                 cumAsk[r] = acc;
             }
         }
 
         // cambios del libro en la ventana (por fila) y operado reciente
-        var change = new Dictionary<long, decimal>();
+        var change = _change;
+        change.Clear();
         var ago = dom.BookAgo(now);
         if (ago is { } old && now - old.Time >= TimeSpan.FromSeconds(2))
         {
-            var oldB = new Dictionary<long, decimal>();
-            var oldA = new Dictionary<long, decimal>();
-            foreach (var (k, v) in old.Bids) oldB[dom.RowOf(k)] = oldB.GetValueOrDefault(dom.RowOf(k)) + v;
-            foreach (var (k, v) in old.Asks) oldA[dom.RowOf(k)] = oldA.GetValueOrDefault(dom.RowOf(k)) + v;
+            var oldB = _oldB;
+            var oldA = _oldA;
+            oldB.Clear();
+            oldA.Clear();
+            foreach (var (k, v) in old.Bids)
+            {
+                long rr = dom.RowOf(k);
+                oldB[rr] = oldB.GetValueOrDefault(rr) + v;
+            }
+            foreach (var (k, v) in old.Asks)
+            {
+                long rr = dom.RowOf(k);
+                oldA[rr] = oldA.GetValueOrDefault(rr) + v;
+            }
             for (long r = bottomRow; r <= _topRow; r++)
             {
                 decimal nowSz = r >= bestAskRow ? asks.GetValueOrDefault(r) : r <= bestBidRow ? bids.GetValueOrDefault(r) : 0;
@@ -364,22 +462,25 @@ public sealed class DomRenderer
             }
         }
 
-        var recent = new Dictionary<long, (decimal Bid, decimal Ask)>();
+        var recent = _recent;
+        recent.Clear();
         {
             var store = dom.Data.Trades;
-            var since = now - TimeSpan.FromSeconds(Math.Max(5, s.ChangeWindowSeconds));
-            for (int i = store.Count - 1; i >= 0 && store.GetTime(i) >= since; i--)
+            var sinceTicks = (now - TimeSpan.FromSeconds(Math.Max(5, s.ChangeWindowSeconds))).Ticks;
+            for (int i = store.Count - 1; i >= 0; i--)
             {
-                if (store.GetId(i) < 0) continue;
-                long r = dom.RowOf(store.GetPriceTicks(i));
+                store.ReadAt(i, out long id, out long timeTicks, out long priceTicks, out decimal vol, out var side);
+                if (timeTicks < sinceTicks) break;
+                if (id < 0) continue;
+                long r = dom.RowOf(priceTicks);
                 recent.TryGetValue(r, out var v);
-                var vol = store.GetVolume(i);
-                recent[r] = store.GetSide(i) == TradeSide.Sell ? (v.Bid + vol, v.Ask) : (v.Bid, v.Ask + vol);
+                recent[r] = side == TradeSide.Sell ? (v.Bid + vol, v.Ask) : (v.Bid, v.Ask + vol);
             }
         }
 
         // operado en la sesión por fila (se guarda por tick)
-        var session = new Dictionary<long, (decimal Bid, decimal Ask)>();
+        var session = _session;
+        session.Clear();
         foreach (var (tk, v) in dom.SessionVolume)
         {
             long r = dom.RowOf(tk);
@@ -408,7 +509,8 @@ public sealed class DomRenderer
         decimal largeAt = s.LargeSize;
         if (largeAt <= 0)
         {
-            var sizes = new List<decimal>();
+            var sizes = _sizes;
+            sizes.Clear();
             for (long r = bottomRow; r <= _topRow; r++)
             {
                 decimal v = U(r >= bestAskRow ? asks.GetValueOrDefault(r) : r <= bestBidRow ? bids.GetValueOrDefault(r) : 0, r);
@@ -424,7 +526,8 @@ public sealed class DomRenderer
         int hoverRow = mouseY is float my && my > _headerH ? (int)((my - _headerH) / _rowH) : -1;
 
         // marcas de distancia: la fila más cercana a cada % del precio, de cada lado
-        var marks = new Dictionary<long, string>();
+        var marks = _marks;
+        marks.Clear();
         if (mid > 0)
             foreach (var pct in s.Marks())
             {
@@ -687,7 +790,7 @@ public sealed class DomRenderer
         string head = $"{UiText.Tr("Spread")} {inst.FormatPrice(spread)} ({(double)(spread / mid) * 1e4:0.0} bp) · ×{dom.Step} tick";
         _text.Color = t.TextDim;
         canvas.DrawUiText(head, 6, y1, font, _text);
-        string lockText = dom.AutoCenter ? UiText.Tr("🔒 居中锁定") : UiText.Tr("▲ 点击锁定居中");
+        string lockText = dom.AutoCenter ? UiText.Tr("Centro fijo") : UiText.Tr("▲ Fijar centro");
         float lockW = RenderContext.MeasureWidth(font, lockText);
         if (_width - lockW - 8 > RenderContext.MeasureWidth(font, head) + 12)
         {
@@ -697,7 +800,7 @@ public sealed class DomRenderer
         float x = 6;
         var bidC = C(dom.Settings.BidColor).WithAlpha(255);
         var askC = C(dom.Settings.AskColor).WithAlpha(255);
-        foreach (var pct in new[] { 0.5m, 2m, 10m })
+        foreach (var pct in DepthPctBands)
         {
             decimal b = Within(book.Bids, pct, true), a = Within(book.Asks, pct, false);
             string label = pct.ToString("0.#") + "%";

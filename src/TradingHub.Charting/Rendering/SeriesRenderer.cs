@@ -14,18 +14,7 @@ internal static class Sk
 {
     public static SKColor ToSk(this Color c) => new(c.R, c.G, c.B, c.A);
 
-    public static SKPathEffect? Dash(DashStyle style, float w)
-    {
-        float u = Math.Max(1f, w);
-        return style switch
-        {
-            DashStyle.Dash => SKPathEffect.CreateDash(new[] { 6 * u, 3 * u }, 0),
-            DashStyle.Dot => SKPathEffect.CreateDash(new[] { 1.5f * u, 2 * u }, 0),
-            DashStyle.DashDot => SKPathEffect.CreateDash(new[] { 6 * u, 2 * u, 1.5f * u, 2 * u }, 0),
-            DashStyle.DashDotDot => SKPathEffect.CreateDash(new[] { 6 * u, 2 * u, 1.5f * u, 2 * u, 1.5f * u, 2 * u }, 0),
-            _ => null,
-        };
-    }
+    public static SKPathEffect? Dash(DashStyle style, float w) => RenderContext.GetDashEffect(style, w);
 
     public static SKPathEffect? Dash(LineDashStyle style, float w) => Dash(style switch
     {
@@ -41,16 +30,32 @@ internal static class Sk
 internal readonly record struct AxisLabel(float Y, string Text, SKColor Background, SKColor Foreground);
 
 /// <summary>Dibuja las series y objetos de los indicadores.</summary>
-internal sealed class SeriesRenderer
+internal sealed class SeriesRenderer : IDisposable
 {
     private readonly SKPaint _stroke = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeJoin = SKStrokeJoin.Round, StrokeCap = SKStrokeCap.Round };
     private readonly SKPaint _fill = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
     private readonly SKPaint _text = new() { IsAntialias = true };
+    private readonly SKPath _path = new();
+    private readonly Dictionary<int, SKColor> _paintBars = new();
+    private readonly List<SKPoint> _upper = new(256);
+    private readonly List<SKPoint> _lower = new(256);
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _stroke.PathEffect = null;
+        _stroke.Dispose();
+        _fill.Dispose();
+        _text.Dispose();
+        _path.Dispose();
+    }
 
     /// <summary>Colores de vela pedidos por indicadores (PaintbarsDataSeries).</summary>
     public Dictionary<int, SKColor> CollectPaintBars(ChartModel model, ChartLayout layout)
     {
-        var res = new Dictionary<int, SKColor>();
+        _paintBars.Clear();
         foreach (var slot in model.Indicators)
         {
             if (!slot.Visible || slot.Panel != null) continue;
@@ -61,12 +66,12 @@ internal sealed class SeriesRenderer
                 {
                     // transparente = el indicador oculta esa vela del gráfico (así lo hace Heikin Ashi de ATAS)
                     var c = pb[i];
-                    if (c.HasValue) res[i] = c.Value.ToSk();
+                    if (c.HasValue) _paintBars[i] = c.Value.ToSk();
                 }
             }
         }
 
-        return res;
+        return _paintBars;
     }
 
     /// <summary>
@@ -84,7 +89,7 @@ internal sealed class SeriesRenderer
                 if (s is CandleDataSeries cds && cds.Visible && !cds.IsHidden)
                 {
                     for (int i = layout.LastVisible; i >= layout.FirstVisible && i >= layout.LastVisible - 20; i--)
-                        if (i < cds.Count && !cds[i].IsEmpty) return true;
+                        if (cds.TryGetExisting(i, out var candle) && !candle.IsEmpty) return true;
                 }
             }
         }
@@ -167,7 +172,7 @@ internal sealed class SeriesRenderer
             {
                 _stroke.StrokeWidth = w;
                 _stroke.PathEffect = Sk.Dash(vs.LineDashStyle, w);
-                SKPath? path = null;
+                bool pathActive = false;
                 SKColor pathColor = baseColor;
                 float px = 0, py = 0;
                 bool hasPrev = false;
@@ -184,20 +189,22 @@ internal sealed class SeriesRenderer
                     var col = vs.Colors.Has(i) ? vs.Colors[i].ToSk() : baseColor;
                     if (hasPrev && !vs.IsThisPointOfEndLine(i - 1))
                     {
-                        if (path == null || col != pathColor)
+                        if (!pathActive || col != pathColor)
                         {
-                            Flush(canvas, ref path, pathColor);
-                            path = new SKPath();
-                            path.MoveTo(px, py);
+                            if (pathActive) FlushScratch(canvas, pathColor);
+                            _path.Rewind();
+                            _path.MoveTo(px, py);
                             pathColor = col;
+                            pathActive = true;
                         }
 
-                        if (vs.VisualType == VisualMode.Steps) path.LineTo(x, py);
-                        path.LineTo(x, y);
+                        if (vs.VisualType == VisualMode.Steps) _path.LineTo(x, py);
+                        _path.LineTo(x, y);
                     }
-                    else
+                    else if (pathActive)
                     {
-                        Flush(canvas, ref path, pathColor);
+                        FlushScratch(canvas, pathColor);
+                        pathActive = false;
                     }
 
                     px = x;
@@ -205,7 +212,7 @@ internal sealed class SeriesRenderer
                     hasPrev = true;
                 }
 
-                Flush(canvas, ref path, pathColor);
+                if (pathActive) FlushScratch(canvas, pathColor);
                 _stroke.PathEffect = null;
                 break;
             }
@@ -275,13 +282,11 @@ internal sealed class SeriesRenderer
         }
     }
 
-    private void Flush(SKCanvas canvas, ref SKPath? path, SKColor color)
+    private void FlushScratch(SKCanvas canvas, SKColor color)
     {
-        if (path == null) return;
         _stroke.Color = color;
-        canvas.DrawPath(path, _stroke);
-        path.Dispose();
-        path = null;
+        canvas.DrawPath(_path, _stroke);
+        _path.Rewind();
     }
 
     private void RenderMarkers(SKCanvas canvas, ChartLayout layout, PanelLayout panel, ValueDataSeries vs, int first, int last, SKColor baseColor, float w)
@@ -312,22 +317,22 @@ internal sealed class SeriesRenderer
                     break;
                 case VisualMode.UpArrow:
                 {
-                    using var p = new SKPath();
-                    p.MoveTo(x, y);
-                    p.LineTo(x - size / 2, y + size * 0.8f);
-                    p.LineTo(x + size / 2, y + size * 0.8f);
-                    p.Close();
-                    canvas.DrawPath(p, _fill);
+                    _path.Rewind();
+                    _path.MoveTo(x, y);
+                    _path.LineTo(x - size / 2, y + size * 0.8f);
+                    _path.LineTo(x + size / 2, y + size * 0.8f);
+                    _path.Close();
+                    canvas.DrawPath(_path, _fill);
                     break;
                 }
                 case VisualMode.DownArrow:
                 {
-                    using var p = new SKPath();
-                    p.MoveTo(x, y);
-                    p.LineTo(x - size / 2, y - size * 0.8f);
-                    p.LineTo(x + size / 2, y - size * 0.8f);
-                    p.Close();
-                    canvas.DrawPath(p, _fill);
+                    _path.Rewind();
+                    _path.MoveTo(x, y);
+                    _path.LineTo(x - size / 2, y - size * 0.8f);
+                    _path.LineTo(x + size / 2, y - size * 0.8f);
+                    _path.Close();
+                    canvas.DrawPath(_path, _fill);
                     break;
                 }
                 default:
@@ -341,37 +346,36 @@ internal sealed class SeriesRenderer
     {
         int first = Math.Max(0, layout.FirstVisible - 1), last = Math.Min(rs.Count - 1, layout.LastVisible + 1);
         _fill.Color = rs.RangeColor.ToSk();
-        var upper = new List<SKPoint>();
-        var lower = new List<SKPoint>();
+        _upper.Clear();
+        _lower.Clear();
 
         void FlushPoly()
         {
-            if (upper.Count >= 2)
+            if (_upper.Count >= 2)
             {
-                using var path = new SKPath();
-                path.MoveTo(upper[0]);
-                for (int k = 1; k < upper.Count; k++) path.LineTo(upper[k]);
-                for (int k = lower.Count - 1; k >= 0; k--) path.LineTo(lower[k]);
-                path.Close();
-                canvas.DrawPath(path, _fill);
+                _path.Rewind();
+                _path.MoveTo(_upper[0]);
+                for (int k = 1; k < _upper.Count; k++) _path.LineTo(_upper[k]);
+                for (int k = _lower.Count - 1; k >= 0; k--) _path.LineTo(_lower[k]);
+                _path.Close();
+                canvas.DrawPath(_path, _fill);
             }
 
-            upper.Clear();
-            lower.Clear();
+            _upper.Clear();
+            _lower.Clear();
         }
 
         for (int i = first; i <= last; i++)
         {
-            var v = rs[i];
-            if (v == null || (v.Upper == 0 && v.Lower == 0))
+            if (!rs.TryGetExisting(i, out var v) || (v.Upper == 0 && v.Lower == 0))
             {
                 FlushPoly();
                 continue;
             }
 
             float x = layout.CenterX(i);
-            upper.Add(new SKPoint(x, panel.Y(v.Upper)));
-            lower.Add(new SKPoint(x, panel.Y(v.Lower)));
+            _upper.Add(new SKPoint(x, panel.Y(v.Upper)));
+            _lower.Add(new SKPoint(x, panel.Y(v.Lower)));
         }
 
         FlushPoly();
@@ -383,8 +387,7 @@ internal sealed class SeriesRenderer
         int first = layout.FirstVisible, last = Math.Min(cs.Count - 1, layout.LastVisible);
         for (int i = first; i <= last; i++)
         {
-            var c = cs[i];
-            if (c == null || c.IsEmpty) continue;
+            if (!cs.TryGetExisting(i, out var c) || c.IsEmpty) continue;
             float x = layout.CenterX(i);
             bool up = c.Close >= c.Open;
             var col = c.Color?.ToSk() ?? (cs.Colors.Has(i) ? cs.Colors[i].ToSk() : (up ? cs.UpCandleColor : cs.DownCandleColor).ToSk());
@@ -413,8 +416,7 @@ internal sealed class SeriesRenderer
         int first = layout.FirstVisible, last = Math.Min(ps.Count - 1, layout.LastVisible);
         for (int i = first; i <= last; i++)
         {
-            var list = ps[i];
-            if (list == null || list.Count == 0) continue;
+            if (!ps.TryGetExisting(i, out var list) || list.Count == 0) continue;
             float cx = layout.CenterX(i);
             foreach (var sel in list.ToArray())
             {
@@ -445,23 +447,23 @@ internal sealed class SeriesRenderer
                         break;
                     case ObjectType.Triangle:
                     {
-                        using var p = new SKPath();
-                        p.MoveTo(cx, yMid - size / 2f);
-                        p.LineTo(cx + size / 2f, yMid + size / 2f);
-                        p.LineTo(cx - size / 2f, yMid + size / 2f);
-                        p.Close();
-                        canvas.DrawPath(p, _fill);
+                        _path.Rewind();
+                        _path.MoveTo(cx, yMid - size / 2f);
+                        _path.LineTo(cx + size / 2f, yMid + size / 2f);
+                        _path.LineTo(cx - size / 2f, yMid + size / 2f);
+                        _path.Close();
+                        canvas.DrawPath(_path, _fill);
                         break;
                     }
                     case ObjectType.Diamond:
                     {
-                        using var p = new SKPath();
-                        p.MoveTo(cx, yMid - size / 2f);
-                        p.LineTo(cx + size / 2f, yMid);
-                        p.LineTo(cx, yMid + size / 2f);
-                        p.LineTo(cx - size / 2f, yMid);
-                        p.Close();
-                        canvas.DrawPath(p, _fill);
+                        _path.Rewind();
+                        _path.MoveTo(cx, yMid - size / 2f);
+                        _path.LineTo(cx + size / 2f, yMid);
+                        _path.LineTo(cx, yMid + size / 2f);
+                        _path.LineTo(cx - size / 2f, yMid);
+                        _path.Close();
+                        canvas.DrawPath(_path, _fill);
                         break;
                     }
                     case ObjectType.OnlyCluster:
@@ -608,8 +610,7 @@ internal sealed class SeriesRenderer
                     case CandleDataSeries cs:
                         for (int i = first; i <= last && i < cs.Count; i++)
                         {
-                            var c = cs[i];
-                            if (c == null || c.IsEmpty) continue;
+                            if (!cs.TryGetExisting(i, out var c) || c.IsEmpty) continue;
                             Take(c.High);
                             Take(c.Low);
                         }
@@ -618,8 +619,7 @@ internal sealed class SeriesRenderer
                     case RangeDataSeries rs:
                         for (int i = first; i <= last && i < rs.Count; i++)
                         {
-                            var v = rs[i];
-                            if (v == null || (v.Upper == 0 && v.Lower == 0)) continue;
+                            if (!rs.TryGetExisting(i, out var v) || (v.Upper == 0 && v.Lower == 0)) continue;
                             Take(v.Upper);
                             Take(v.Lower);
                         }

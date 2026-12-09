@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using TradingHub.Common.Logging;
 using TradingHub.Data;
 using TradingHub.Indicators;
@@ -34,6 +35,9 @@ public sealed class IndicatorSlot
 
     /// <summary>Cambia con cada captura de <see cref="DrawnLines"/>.</summary>
     internal int DrawnGeneration;
+
+    /// <summary>StaticVersion en la que se capturaron <see cref="DrawnLines"/> por última vez.</summary>
+    internal long CapturedStaticVersion = -1;
 
     internal bool NeedsRecalc = true;
     internal bool Initialized;
@@ -142,10 +146,13 @@ public sealed class ChartModel : IIndicatorHost, IIndicatorDataProvider, IDispos
 {
     private readonly List<IndicatorCandle> _wrappers = new();
     private readonly List<(Indicator Ind, TimeSpan Interval, Action Action, DateTime Next)> _timers = new();
-    private readonly Queue<Action> _invokes = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _invokes = new();
+    private readonly Action _onStatusChanged;
     private int? _autoStep;
     private CumulativeTrade? _openCumulative;
     private long _lastBestBid = long.MinValue, _lastBestAsk = long.MaxValue;
+    private long _lastHeatmapGen = -1;
+    private readonly Dictionary<long, (decimal Bid, decimal Ask, decimal Between)> _tickScratch = new(256);
     private readonly ChartInfo _chartInfo;
     private readonly InstrumentInfo _instrumentInfo = new();
     private readonly MarketDepthInfo _depthInfo;
@@ -160,10 +167,11 @@ public sealed class ChartModel : IIndicatorHost, IIndicatorDataProvider, IDispos
         _chartInfo = new ChartInfo(() => (IChartContainer?)LastLayout?.Main ?? EmptyContainer.Instance);
         _depthInfo = new MarketDepthInfo(DepthSnapshotArgs, () => SumDepth(BookSide.Ask), () => SumDepth(BookSide.Bid));
 
+        _onStatusChanged = () => Invalidate();
         data.TradesAppended += OnTradesAppended;
         data.HistoryLoaded += OnHistoryLoaded;
         data.DepthUpdated += OnDepthUpdated;
-        data.StatusChanged += () => Invalidate();
+        data.StatusChanged += _onStatusChanged;
         Rebuild();
     }
 
@@ -182,6 +190,14 @@ public sealed class ChartModel : IIndicatorHost, IIndicatorDataProvider, IDispos
     /// <summary>Línea de indicador elegida con el clic derecho (se resalta mientras está abierto su menú).</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public AlertOperand? HighlightedLine { get; set; }
+
+    /// <summary>Pide capturar las líneas dibujadas en el próximo render (p. ej. al abrir menú contextual sin alertas activas).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CaptureDrawnLinesOnce { get; set; }
+
+    /// <summary>Si es true, omite DrawnLineCapture en renders en vivo sin alertas activas y captura bajo demanda al usar clic derecho/alertas.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool LazyDrawnLineCapture { get; set; }
 
     /// <summary>Alertas sobre el precio y las líneas de los indicadores de este gráfico (ver <see cref="ChartAlertEngine"/>).</summary>
     public List<ChartAlert> Alerts { get; set; } = new();
@@ -248,8 +264,11 @@ public sealed class ChartModel : IIndicatorHost, IIndicatorDataProvider, IDispos
 
     public bool IsDirty { get; private set; } = true;
 
-/// <summary>Versión de la capa estática (velas, footprint, mapa de calor, indicadores y ejes). No sube cuando solo cambia el cursor o la capa interactiva.</summary>
-public long StaticVersion { get; private set; } = 1;
+    /// <summary>Versión de la capa estática (velas, footprint, mapa de calor, indicadores y ejes). No sube cuando solo cambia el cursor o la capa interactiva.</summary>
+    public long StaticVersion { get; private set; } = 1;
+
+    /// <summary>Versión que además se incrementa cada vez que el renderer reconstruye el cuadro estático (incluyendo cambios de tamaño de ventana).</summary>
+    internal long StaticRenderVersion { get; set; } = 1;
     public event Action? Invalidated;
     public event Action<AlertInfo>? AlertRaised;
 
@@ -263,6 +282,7 @@ public long StaticVersion { get; private set; } = 1;
     public void Invalidate()
     {
         StaticVersion++;
+        StaticRenderVersion++;
         IsDirty = true;
         Invalidated?.Invoke();
     }
@@ -510,9 +530,8 @@ public long StaticVersion { get; private set; } = 1;
     public void Update()
     {
         RefreshFixedProfiles();
-        while (_invokes.Count > 0)
+        while (_invokes.TryDequeue(out var a))
         {
-            var a = _invokes.Dequeue();
             try { a(); }
             catch (Exception ex) { this.LogError("Error en acción diferida", ex); }
         }
@@ -533,7 +552,7 @@ public long StaticVersion { get; private set; } = 1;
         }
     }
 
-    /// <summary>Presupuesto máximo por cuadro en milisঙ্গেundos para recálculos diferidos en vivo (0 = sin límite, procesa todos).</summary>
+    /// <summary>Presupuesto máximo por cuadro en milisegundos para recálculos diferidos en vivo (0 = sin límite, procesa todos).</summary>
     public int MaxSyncRecalcMsPerFrame { get; set; }
 
     private void ProcessPending(bool enforceFrameBudget = false)
@@ -650,32 +669,65 @@ public long StaticVersion { get; private set; } = 1;
         _lastBestBid = snap.BestBidTicks;
         _lastBestAsk = snap.BestAskTicks;
 
-        if (Indicators.Any(s => s.WantsDepth) && update.Changes.Count > 0)
+        bool wantsDepth = false;
+        bool wantsBest = false;
+        for (int i = 0; i < Indicators.Count; i++)
         {
-            var args = update.Changes.Select(c => new MarketDataArg
-            {
-                Time = snap.Time,
-                Price = Instrument.FromTicks(c.PriceTicks),
-                Volume = c.Size,
-                DataType = c.Side == BookSide.Bid ? MarketDataType.Bid : MarketDataType.Ask,
-                Security = Instrument.Symbol,
-            }).ToList();
-            foreach (var slot in Indicators.Where(s => s.WantsDepth && !s.NeedsRecalc))
-                Safe(slot, () => slot.Indicator.HostMarketDepths(args));
+            var s = Indicators[i];
+            if (s.NeedsRecalc) continue;
+            if (s.WantsDepth) wantsDepth = true;
+            if (s.WantsBestBidAsk) wantsBest = true;
         }
 
-        if (bestChanged && Indicators.Any(s => s.WantsBestBidAsk))
+        if (wantsDepth && update.Changes.Count > 0)
         {
-            var bid = new MarketDataArg { Time = snap.Time, Price = Instrument.FromTicks(snap.BestBidTicks), Volume = snap.BestBidSize, DataType = MarketDataType.Bid };
-            var ask = new MarketDataArg { Time = snap.Time, Price = Instrument.FromTicks(snap.BestAskTicks), Volume = snap.BestAskSize, DataType = MarketDataType.Ask };
-            foreach (var slot in Indicators.Where(s => s.WantsBestBidAsk && !s.NeedsRecalc))
+            var args = new List<MarketDataArg>(update.Changes.Count);
+            foreach (var c in update.Changes)
             {
-                Safe(slot, () => slot.Indicator.HostBestBidAsk(bid));
-                Safe(slot, () => slot.Indicator.HostBestBidAsk(ask));
+                args.Add(new MarketDataArg
+                {
+                    Time = snap.Time,
+                    Price = Instrument.FromTicks(c.PriceTicks),
+                    Volume = c.Size,
+                    DataType = c.Side == BookSide.Bid ? MarketDataType.Bid : MarketDataType.Ask,
+                    Security = Instrument.Symbol,
+                });
+            }
+
+            foreach (var slot in Indicators)
+            {
+                if (slot.WantsDepth && !slot.NeedsRecalc)
+                    Safe(slot, () => slot.Indicator.HostMarketDepths(args));
             }
         }
 
-        Invalidate();
+        if (bestChanged && wantsBest)
+        {
+            var bid = new MarketDataArg { Time = snap.Time, Price = Instrument.FromTicks(snap.BestBidTicks), Volume = snap.BestBidSize, DataType = MarketDataType.Bid };
+            var ask = new MarketDataArg { Time = snap.Time, Price = Instrument.FromTicks(snap.BestAskTicks), Volume = snap.BestAskSize, DataType = MarketDataType.Ask };
+            foreach (var slot in Indicators)
+            {
+                if (slot.WantsBestBidAsk && !slot.NeedsRecalc)
+                {
+                    Safe(slot, () => slot.Indicator.HostBestBidAsk(bid));
+                    Safe(slot, () => slot.Indicator.HostBestBidAsk(ask));
+                }
+            }
+        }
+
+        // Invalida la capa estática si llegó nueva muestra de liquidez (cada SampleSeconds) con mapa de calor o indicadores visibles,
+        // o si algún indicador escucha cambios de profundidad / mejor bid-ask
+        long liqGen = Data.Liquidity.Generation;
+        bool hasVisibleIndicators = false;
+        for (int i = 0; i < Indicators.Count; i++)
+        {
+            if (Indicators[i].Visible) { hasVisibleIndicators = true; break; }
+        }
+
+        bool liqUpdated = liqGen != _lastHeatmapGen && (Settings.ShowLiquidityHeatmap || hasVisibleIndicators);
+        if (liqUpdated) _lastHeatmapGen = liqGen;
+        if (liqUpdated || (wantsDepth && update.Changes.Count > 0) || (bestChanged && wantsBest))
+            Invalidate();
     }
 
     private IEnumerable<MarketDataArg> DepthSnapshotArgs()
@@ -818,6 +870,34 @@ public long StaticVersion { get; private set; } = 1;
         }
     }
 
+    /// <summary>Recorrido incremental sin asignaciones de operaciones desde <paramref name="startOffset"/> en una vela.</summary>
+    public int VisitTrades(int bar, int startOffset, Action<BarTrade> visit)
+    {
+        if (bar < 0 || bar >= Series.Count) return 0;
+        var c = Series[bar];
+        if (c.FirstTradeIndex < 0 || c.LastTradeIndex < c.FirstTradeIndex) return 0;
+        var store = Data.Trades;
+        int last = Math.Min(c.LastTradeIndex, store.Count - 1);
+        int total = last - c.FirstTradeIndex + 1;
+        if (total <= 0) return 0;
+        int offset = Math.Clamp(startOffset, 0, total);
+        if (offset >= total) return total;
+        bool aggregate = Data.Feed is TradingHub.Feeds.AggregateFeed;
+        for (int i = c.FirstTradeIndex + offset; i <= last; i++)
+        {
+            store.ReadAt(i, out long id, out long timeTicks, out long priceTicks, out decimal vol, out var side);
+            visit(new BarTrade(
+                id,
+                new DateTime(timeTicks, DateTimeKind.Utc),
+                Instrument.FromTicks(priceTicks),
+                vol,
+                side == TradeSide.Buy,
+                aggregate ? TradingHub.Feeds.AggregateFeed.SourceOf(id) : 0));
+        }
+
+        return total;
+    }
+
     /// <summary>Niveles al tick de una vela: con las filas del gráfico en 1 tick son los de la vela; si no, se arman de las operaciones.</summary>
     public IEnumerable<PriceVolumeInfo> GetTickLevels(int bar)
     {
@@ -826,19 +906,72 @@ public long StaticVersion { get; private set; } = 1;
         var c = Series[bar];
         if (c.FirstTradeIndex < 0 || c.LastTradeIndex < c.FirstTradeIndex) return GetCandle(bar).GetAllPriceLevels();
         var store = Data.Trades;
-        var acc = new SortedDictionary<long, (decimal Bid, decimal Ask)>();
+        _tickScratch.Clear();
         int last = Math.Min(c.LastTradeIndex, store.Count - 1);
         for (int i = c.FirstTradeIndex; i <= last; i++)
         {
-            long p = store.GetPriceTicks(i);
-            acc.TryGetValue(p, out var v);
-            acc[p] = store.GetSide(i) == TradeSide.Buy ? (v.Bid, v.Ask + store.GetVolume(i)) : (v.Bid + store.GetVolume(i), v.Ask);
+            store.ReadAt(i, out _, out _, out long p, out decimal vol, out var side);
+            ref var v = ref CollectionsMarshal.GetValueRefOrAddDefault(_tickScratch, p, out _);
+            if (side == TradeSide.Buy) v.Ask += vol;
+            else if (side == TradeSide.Sell) v.Bid += vol;
+            else v.Between += vol;
         }
 
-        var list = new List<PriceVolumeInfo>(acc.Count);
-        foreach (var (p, v) in acc)
-            list.Add(new PriceVolumeInfo(Instrument.FromTicks(p)) { Bid = v.Bid, Ask = v.Ask, Volume = v.Bid + v.Ask });
+        var keys = new long[_tickScratch.Count];
+        int n = 0;
+        foreach (var k in _tickScratch.Keys) keys[n++] = k;
+        Array.Sort(keys, 0, n);
+        var list = new List<PriceVolumeInfo>(n);
+        for (int i = 0; i < n; i++)
+        {
+            var p = keys[i];
+            var v = _tickScratch[p];
+            list.Add(new PriceVolumeInfo(Instrument.FromTicks(p)) { Bid = v.Bid, Ask = v.Ask, Between = v.Between, Volume = v.Bid + v.Ask + v.Between });
+        }
+
         return list;
+    }
+
+    /// <summary>Recorrido sin asignaciones de los niveles al tick de una vela (sin SortedDictionary ni PriceVolumeInfo).</summary>
+    public void VisitTickLevels(int bar, Action<long, decimal, decimal, decimal> visit)
+    {
+        if (bar < 0 || bar >= Series.Count) return;
+        var c = Series[bar];
+        int step = Series.PriceStep;
+        if (step <= 1 || c.FirstTradeIndex < 0 || c.LastTradeIndex < c.FirstTradeIndex)
+        {
+            var lv = c.Levels;
+            if (lv.IsEmpty) return;
+            if (lv.IsDense)
+            {
+                for (long r = lv.MinRow; r <= lv.MaxRow; r++)
+                {
+                    ref readonly var d = ref lv.UnsafeAt(r);
+                    if (!d.IsEmpty) visit(r * step, d.Bid, d.Ask, d.Between);
+                }
+            }
+            else
+            {
+                lv.ForEachUnordered((r, d) => visit(r * step, d.Bid, d.Ask, d.Between));
+            }
+
+            return;
+        }
+
+        var store = Data.Trades;
+        _tickScratch.Clear();
+        int last = Math.Min(c.LastTradeIndex, store.Count - 1);
+        for (int i = c.FirstTradeIndex; i <= last; i++)
+        {
+            store.ReadAt(i, out _, out _, out long p, out decimal vol, out var side);
+            ref var v = ref CollectionsMarshal.GetValueRefOrAddDefault(_tickScratch, p, out _);
+            if (side == TradeSide.Buy) v.Ask += vol;
+            else if (side == TradeSide.Sell) v.Bid += vol;
+            else v.Between += vol;
+        }
+
+        foreach (var kv in _tickScratch)
+            visit(kv.Key, kv.Value.Bid, kv.Value.Ask, kv.Value.Between);
     }
 
     public InstrumentInfo InstrumentInfo => _instrumentInfo;
@@ -985,6 +1118,9 @@ public long StaticVersion { get; private set; } = 1;
         Data.TradesAppended -= OnTradesAppended;
         Data.HistoryLoaded -= OnHistoryLoaded;
         Data.DepthUpdated -= OnDepthUpdated;
+        Data.StatusChanged -= _onStatusChanged;
+        _timers.Clear();
+        _fixedProfileSubs.Clear();
         foreach (var s in Indicators.ToArray())
         {
             try { s.Indicator.HostDetach(); }

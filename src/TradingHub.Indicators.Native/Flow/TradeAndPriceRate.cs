@@ -121,7 +121,7 @@ public class TradeAndPriceRate : Indicator
         {
             RateMetric.VolumePerSec => (double)(inQuoteUsd ? candle.Volume * px : candle.Volume) / secs,
             RateMetric.DeltaPerSec => (double)(inQuoteUsd ? candle.Delta * px : candle.Delta) / secs,
-            RateMetric.TradesPerSec => Math.Max(1.0, (double)candle.GetAllPriceLevels().Count()) / secs,
+            RateMetric.TradesPerSec => (candle.Ticks > 0 ? (double)candle.Ticks : Math.Max(1.0, (double)candle.GetAllPriceLevels().Count())) / secs,
             RateMetric.PathTicksPerSec => (double)((2m * (candle.High - candle.Low) - Math.Abs(candle.Close - candle.Open)) / tick) / secs,
             RateMetric.NetTicksPerSec => (double)((candle.Close - candle.Open) / tick) / secs,
             _ => 0.0,
@@ -165,19 +165,30 @@ public class TradeAndPriceRate : Indicator
     protected override void OnCalculate(int bar, decimal value)
     {
         var c = GetCandle(bar);
-        double durSecs = 60.0;
-        if (bar > 0)
+        double tfSecs = ChartInfo != null ? ChartInfo.GetTimeFrameTypeChartPeriod().TotalSeconds : 0.0;
+        double durSecs = tfSecs > 0 ? tfSecs : 60.0;
+        if (tfSecs > 0)
+        {
+            // En vela en formación usar el tiempo real transcurrido (acotado entre 0,25 s y el marco temporal)
+            if (bar == CurrentBar - 1 && !c.IsCandleFinished)
+            {
+                double elapsed = c.LastTime > c.Time ? (c.LastTime - c.Time).TotalSeconds : 0.25;
+                durSecs = Math.Clamp(elapsed, 0.25, tfSecs);
+            }
+        }
+        else if (c.LastTime > c.Time)
+        {
+            double span = (c.LastTime - c.Time).TotalSeconds;
+            if (span >= 0.25 && span < 86400 * 3) durSecs = span;
+        }
+        else if (bar > 0)
         {
             double diff = (c.Time - GetCandle(bar - 1).Time).TotalSeconds;
-            if (diff > 0 && diff < 86400 * 7) durSecs = diff;
-        }
-        else if (ChartInfo != null)
-        {
-            var tf = ChartInfo.GetTimeFrameTypeChartPeriod();
-            if (tf > TimeSpan.Zero) durSecs = tf.TotalSeconds;
+            if (diff > 0 && diff < 86400 * 3) durSecs = diff;
         }
 
-        decimal tick = InstrumentInfo?.TickSize > 0 ? InstrumentInfo.TickSize : 0.01m;
+        decimal tick = InstrumentInfo is { InstrumentTickSize: > 0 } ii ? ii.InstrumentTickSize
+            : InstrumentInfo is { TickSize: > 0 } i2 ? i2.TickSize : 0.01m;
         double raw = ComputeRawRate(c, durSecs, tick, _metric, _unit == VolumeUnitMode.QuoteUsd);
 
         while (_rawValues.Count <= bar) _rawValues.Add(0.0);

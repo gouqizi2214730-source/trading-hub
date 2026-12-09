@@ -384,11 +384,8 @@ internal sealed class MarketConditions
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var raw = cache.OrderBy(kv => kv.Key).ToDictionary(kv => kv.Key.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), kv => kv.Value);
-            var tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(raw, Json));
-            File.Move(tmp, path, overwrite: true);
+            TradingHub.Common.AtomicFile.WriteAllText(path, JsonSerializer.Serialize(raw, Json));
         }
         catch (Exception ex)
         {

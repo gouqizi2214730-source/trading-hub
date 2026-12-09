@@ -92,6 +92,12 @@ public class Order
     /// <summary>Solo puede reducir la posición (stops y objetivos).</summary>
     public bool ReduceOnly { get; set; }
 
+    /// <summary>Precio promedio real de ejecución informado por el broker (0 si no disponible).</summary>
+    public decimal AverageFillPrice { get; set; }
+
+    /// <summary>Comisión acumulada de la orden informada por el broker.</summary>
+    public decimal Commission { get; set; }
+
     /// <summary>Volumen total de la orden.</summary>
     public decimal Volume => QuantityToFill;
     public decimal Filled => QuantityToFill - Unfilled;
@@ -124,19 +130,73 @@ public class MyTrade
 /// <summary>Posición neta en un instrumento.</summary>
 public class Position
 {
+    private readonly object _sync = new();
+    private decimal _volume;
+    private decimal _averagePrice;
+    private decimal _realizedPnL;
+    private decimal _unrealizedPnL;
+    private decimal _commission;
+
     public Security Security { get; set; } = new();
     public Portfolio Portfolio { get; set; } = new();
 
     /// <summary>Volumen con signo (+ comprado, − vendido).</summary>
-    public decimal Volume { get; set; }
-    public decimal AveragePrice { get; set; }
-    public decimal RealizedPnL { get; set; }
-    public decimal UnrealizedPnL { get; set; }
+    public decimal Volume
+    {
+        get { lock (_sync) return _volume; }
+        set { lock (_sync) _volume = value; }
+    }
+
+    public decimal AveragePrice
+    {
+        get { lock (_sync) return _averagePrice; }
+        set { lock (_sync) _averagePrice = value; }
+    }
+
+    public decimal RealizedPnL
+    {
+        get { lock (_sync) return _realizedPnL; }
+        set { lock (_sync) _realizedPnL = value; }
+    }
+
+    public decimal UnrealizedPnL
+    {
+        get { lock (_sync) return _unrealizedPnL; }
+        set { lock (_sync) _unrealizedPnL = value; }
+    }
+
     public decimal OpenVolume => Volume;
-    public decimal Commission { get; set; }
+
+    public decimal Commission
+    {
+        get { lock (_sync) return _commission; }
+        set { lock (_sync) _commission = value; }
+    }
+
     public bool IsFlat => Volume == 0;
 
-    public override string ToString() => IsFlat ? "Sin posición" : $"{(Volume > 0 ? "LARGO" : "CORTO")} {Math.Abs(Volume)} @ {AveragePrice}";
+    /// <summary>Updates all core position metrics atomically across broker and UI threads.</summary>
+    public void Update(decimal volume, decimal averagePrice, decimal unrealizedPnL, decimal? realizedPnL = null)
+    {
+        lock (_sync)
+        {
+            _volume = volume;
+            _averagePrice = averagePrice;
+            _unrealizedPnL = unrealizedPnL;
+            if (realizedPnL.HasValue) _realizedPnL = realizedPnL.Value;
+        }
+    }
+
+    public (decimal Volume, decimal AveragePrice, decimal RealizedPnL, decimal UnrealizedPnL) Snapshot()
+    {
+        lock (_sync) return (_volume, _averagePrice, _realizedPnL, _unrealizedPnL);
+    }
+
+    public override string ToString()
+    {
+        var (vol, avg, _, _) = Snapshot();
+        return vol == 0 ? "Sin posición" : $"{(vol > 0 ? "LARGO" : "CORTO")} {Math.Abs(vol)} @ {avg}";
+    }
 }
 
 /// <summary>

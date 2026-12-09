@@ -49,7 +49,6 @@ public class OrderbookDelta : Indicator
     private BookAggregation _agg = BookAggregation.Average;
     private int _within = 20;
     private DepthRange _range = DepthRange.Ticks;
-    private double _prevBid, _prevAsk;
     private readonly Action _tick;
 
     public OrderbookDelta() : base(true)
@@ -59,7 +58,17 @@ public class OrderbookDelta : Indicator
         DataSeries.Add(_bid);
         DataSeries.Add(_ask);
         LineSeries.Add(new LineSeries("Zero", "Cero") { Value = 0, Color = Color.FromArgb(120, 140, 140, 150), LineDashStyle = LineDashStyle.Solid });
-        _tick = () => RecalculateValues();
+        _tick = () =>
+        {
+            int n = CurrentBar;
+            if (n <= 0 || (n > 1 && _bid.Count < n - 1)) return;
+            decimal prevMain = n - 1 < _main.Count ? _main[n - 1] : decimal.MinValue;
+            decimal prevB = n - 1 < _bid.Count ? _bid[n - 1] : decimal.MinValue;
+            decimal prevA = n - 1 < _ask.Count ? _ask[n - 1] : decimal.MinValue;
+            OnCalculate(n - 1, 0);
+            if (_main[n - 1] != prevMain || _bid[n - 1] != prevB || _ask[n - 1] != prevA)
+                RedrawChart();
+        };
     }
 
     [Display(Name = "Vista", GroupName = "Visualización", Order = 10)]
@@ -91,7 +100,6 @@ public class OrderbookDelta : Indicator
 
     protected override void OnRecalculate()
     {
-        _prevBid = _prevAsk = 0;
         _main.VisualType = _view == BookView.Imbalance ? VisualMode.Line : VisualMode.Histogram;
         _main.Name = _view switch
         {
@@ -154,28 +162,26 @@ public class OrderbookDelta : Indicator
             DepthRange.Pct25 => 25,
             _ => 0,
         };
+        double prevBid = bar > 0 && bar - 1 < _bid.Count ? (double)_bid[bar - 1] : 0;
+        double prevAsk = bar > 0 && bar - 1 < _ask.Count ? (double)_ask[bar - 1] : 0;
+
         var (bid, ask, n) = Measure(GetDepthSamples(bar), _within, _agg, pct);
         if (n == 0)
         {
             // sin fotos: se repite lo anterior para que la línea no se corte (y no cuenta como cambio)
-            bid = _prevBid;
-            ask = _prevAsk;
+            bid = prevBid;
+            ask = prevAsk;
         }
 
         decimal v = _view switch
         {
             BookView.Imbalance => bid + ask > 0 ? (decimal)((bid - ask) / (bid + ask) * 100) : 0,
-            BookView.Change => (decimal)((bid - _prevBid) - (ask - _prevAsk)),
+            BookView.Change => (decimal)((bid - prevBid) - (ask - prevAsk)),
             _ => (decimal)(bid - ask),
         };
         _main[bar] = v;
         _main.Colors[bar] = v >= 0 ? PositiveColor : NegativeColor;
         _bid[bar] = (decimal)bid;
         _ask[bar] = (decimal)ask;
-        if (n > 0 || bar == 0)
-        {
-            _prevBid = bid;
-            _prevAsk = ask;
-        }
     }
 }

@@ -516,7 +516,11 @@ public class VpProfile : VpIndicator
         for (int b = s; b <= e; b++)
         {
             if (_excludeAuction && Vp.IsAuction(GetCandle(b).Time)) continue;
-            foreach (var l in GetTickLevels(b)) sample.Add(l.Volume);
+            VisitTickLevels(b, (_, bid, ask, between) =>
+            {
+                decimal vol = bid + ask + between;
+                if (vol > 0) sample.Add(vol);
+            });
         }
 
         return sample.Count > 0 ? Vp.Median(sample) * _capMult : decimal.MaxValue;
@@ -532,17 +536,18 @@ public class VpProfile : VpIndicator
         }
 
         if (_excludeAuction && Vp.IsAuction(c.Time)) return;
-        decimal unit = acc.StepUnit;
-        foreach (var l in GetTickLevels(bar))
+        var volMode = _volumeMode;
+        var levels = acc.Levels;
+        VisitTickLevels(bar, (tickIdx, bid, ask, between) =>
         {
-            if (l.Volume <= 0) continue;
-            double v = (double)Math.Min(l.Volume, cap);
-            if (_volumeMode == VpVolumeMode.Log) v = Math.Log(1 + v);
-            double buyShare = l.Bid + l.Ask > 0 ? (double)(l.Ask / (l.Bid + l.Ask)) : 0.5;
-            long tickIdx = (long)Math.Round(l.Price / unit);
-            acc.Levels.TryGetValue(tickIdx, out var cur);
-            acc.Levels[tickIdx] = (cur.All + v, cur.Buy + v * buyShare);
-        }
+            decimal total = bid + ask + between;
+            if (total <= 0) return;
+            double v = (double)Math.Min(total, cap);
+            if (volMode == VpVolumeMode.Log) v = Math.Log(1 + v);
+            double buyShare = bid + ask > 0 ? (double)(ask / (bid + ask)) : 0.5;
+            levels.TryGetValue(tickIdx, out var cur);
+            levels[tickIdx] = (cur.All + v, cur.Buy + v * buyShare);
+        });
     }
 
     /// <summary>El período en curso: se suma solo lo nuevo desde la última vez (en «recortar», el tope cambia: se rearma).</summary>
@@ -836,7 +841,8 @@ public class VpProfile : VpIndicator
                 if (r.Values[i] <= 0) continue;
                 decimal lo = r.YMin + i * r.Step, hi = Math.Min(lo + r.Step, r.YMax);
                 int yTop = Y(hi), yBot = Y(lo);
-                var rect = (int len, int dx) => new Rectangle(x0 + dx, Math.Min(yTop, yBot), len, Math.Max(1, Math.Abs(yBot - yTop)));
+                int ry = Math.Min(yTop, yBot);
+                int rh = Math.Max(1, Math.Abs(yBot - yTop));
                 double buy = hasBuy ? r.Buy[i] : r.Values[i] / 2, sell = r.Values[i] - buy;
                 switch (Style)
                 {
@@ -844,14 +850,14 @@ public class VpProfile : VpIndicator
                     {
                         double d = buy - sell;
                         int len = (int)Math.Round(Math.Abs(d) / max * w);
-                        if (len > 0) ctx.FillRectangle(d >= 0 ? BuyColor : SellColor, rect(len, 0));
+                        if (len > 0) ctx.FillRectangle(d >= 0 ? BuyColor : SellColor, new Rectangle(x0, ry, len, rh));
                         break;
                     }
                     case ProfileStyle.BidAsk:
                     {
                         int ls = (int)Math.Round(sell / max * w), lb = (int)Math.Round(buy / max * w);
-                        if (ls > 0) ctx.FillRectangle(SellColor, rect(ls, 0));
-                        if (lb > 0) ctx.FillRectangle(BuyColor, rect(lb, ls));
+                        if (ls > 0) ctx.FillRectangle(SellColor, new Rectangle(x0, ry, ls, rh));
+                        if (lb > 0) ctx.FillRectangle(BuyColor, new Rectangle(x0 + ls, ry, lb, rh));
                         break;
                     }
                     default:
@@ -859,7 +865,7 @@ public class VpProfile : VpIndicator
                         int len = (int)Math.Round(r.Values[i] / max * w);
                         bool inVa = lo >= r.Val && hi <= r.Vah;
                         var color = ColorPocRow && i == pocRow ? PocColor : ColorValueAreaRows && inVa ? ValueAreaRowColor : ProfileColor;
-                        if (len > 0) ctx.FillRectangle(color, rect(len, 0));
+                        if (len > 0) ctx.FillRectangle(color, new Rectangle(x0, ry, len, rh));
                         break;
                     }
                 }

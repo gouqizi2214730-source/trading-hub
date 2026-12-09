@@ -6,6 +6,7 @@ using Xunit;
 namespace TradingHub.Tests;
 
 /// <summary>El agrupado por precio da lo mismo en la CPU, en paralelo y en el acelerador de ILGPU.</summary>
+[Collection("StaticState")]
 public class GpuComputeTests
 {
     [Fact]

@@ -84,6 +84,21 @@ namespace TradingHub.Indicators
         IEnumerable<PriceVolumeInfo> GetTickLevels(int bar) => GetCandle(bar).GetAllPriceLevels();
 
         /// <summary>
+        /// Recorrido sin asignaciones de los niveles al tick de una vela: entrega (tickIndex, bid, ask, between)
+        /// directamente desde las operaciones o niveles sin construir SortedDictionary ni PriceVolumeInfo.
+        /// </summary>
+        void VisitTickLevels(int bar, Action<long, decimal, decimal, decimal> visit)
+        {
+            decimal unit = InstrumentInfo is { InstrumentTickSize: > 0 } ii ? ii.InstrumentTickSize
+                : InstrumentInfo is { TickSize: > 0 } i2 ? i2.TickSize : 0.00000001m;
+            foreach (var l in GetTickLevels(bar))
+            {
+                if (l.Volume <= 0) continue;
+                visit((long)Math.Round(l.Price / unit), l.Bid, l.Ask, l.Between);
+            }
+        }
+
+        /// <summary>
         /// Fotos del libro de órdenes tomadas durante una vela (las que guarda el mapa de calor de liquidez: cada pocos
         /// segundos mientras el gráfico estuvo abierto). Vacío si no hay ninguna.
         /// </summary>
@@ -94,6 +109,22 @@ namespace TradingHub.Indicators
         /// <see cref="BarTrade.Source"/> dice de qué mercado vino cada una (ver <see cref="InstrumentInfo.Sources"/>).
         /// </summary>
         IEnumerable<BarTrade> GetTrades(int bar) => Array.Empty<BarTrade>();
+
+        /// <summary>
+        /// Recorrido incremental sin asignaciones de las operaciones de una vela a partir de <paramref name="startOffset"/>.
+        /// Devuelve el nuevo offset total procesado.
+        /// </summary>
+        int VisitTrades(int bar, int startOffset, Action<BarTrade> visit)
+        {
+            int idx = 0;
+            foreach (var tr in GetTrades(bar))
+            {
+                if (idx >= startOffset) visit(tr);
+                idx++;
+            }
+
+            return idx;
+        }
     }
 
     /// <summary>Una operación de una vela (para indicadores que necesitan cada operación).</summary>
@@ -173,7 +204,16 @@ namespace TradingHub.Indicators
         /// <summary>Los nombres que el usuario les puso en la biblioteca (nombre completo del tipo → nombre).</summary>
         public static IReadOnlyDictionary<string, string> Renamed { get; private set; } = new Dictionary<string, string>();
 
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, string> FactoryNames = new();
+        // ConditionalWeakTable evita anclar como raíz GC los Type de scripts de usuario cargados en ALC coleccionables
+        private static readonly ConditionalWeakTable<Type, string> FactoryNames = new();
+        private static readonly ConditionalWeakTable<Type, string> ReplacedNames = new();
+
+        /// <summary>Nombre del indicador de biblioteca que este tipo reemplaza (en caché débil sin reflexión repetida).</summary>
+        public static string? ReplacedIndicatorOf(Type t)
+        {
+            string val = ReplacedNames.GetValue(t, static x => x.GetCustomAttribute<ReplacesIndicatorAttribute>()?.FullName ?? string.Empty);
+            return val.Length == 0 ? null : val;
+        }
 
         /// <summary>Cambia los nombres puestos por el usuario (la biblioteca los guarda en sus ajustes).</summary>
         public static void SetRenamed(IReadOnlyDictionary<string, string> names) => Renamed = new Dictionary<string, string>(names);
@@ -185,11 +225,11 @@ namespace TradingHub.Indicators
             {
                 if (renamed.TryGetValue(full, out var n) && !string.IsNullOrWhiteSpace(n)) return n;
                 // una copia editada de la biblioteca se llama como el original renombrado
-                var orig = t.GetCustomAttribute<ReplacesIndicatorAttribute>()?.FullName;
+                var orig = ReplacedIndicatorOf(t);
                 if (orig != null && renamed.TryGetValue(orig, out var o) && !string.IsNullOrWhiteSpace(o)) return o;
             }
 
-            return FactoryNames.GetOrAdd(t, FactoryName);
+            return FactoryNames.GetValue(t, static x => FactoryName(x));
         }
 
         [Browsable(false)]
@@ -504,11 +544,17 @@ namespace TradingHub.Indicators
         /// <summary>Niveles de la vela al tick (ver <see cref="IIndicatorHost.GetTickLevels"/>).</summary>
         public IEnumerable<PriceVolumeInfo> GetTickLevels(int bar) => Host?.GetTickLevels(bar) ?? Array.Empty<PriceVolumeInfo>();
 
+        /// <summary>Recorrido nativo sin asignaciones de los niveles al tick de una vela.</summary>
+        public void VisitTickLevels(int bar, Action<long, decimal, decimal, decimal> visit) => Host?.VisitTickLevels(bar, visit);
+
         /// <summary>Fotos del libro de órdenes durante la vela (ver <see cref="IIndicatorHost.GetDepthSamples"/>).</summary>
         public IReadOnlyList<TradingHub.Data.DepthSample> GetDepthSamples(int bar) => Host?.GetDepthSamples(bar) ?? Array.Empty<TradingHub.Data.DepthSample>();
 
         /// <summary>Operaciones de la vela (ver <see cref="IIndicatorHost.GetTrades"/>).</summary>
         public IEnumerable<BarTrade> GetTrades(int bar) => Host?.GetTrades(bar) ?? Array.Empty<BarTrade>();
+
+        /// <summary>Recorrido incremental sin asignaciones de las operaciones de una vela desde <paramref name="startOffset"/>.</summary>
+        public int VisitTrades(int bar, int startOffset, Action<BarTrade> visit) => Host?.VisitTrades(bar, startOffset, visit) ?? 0;
 
         public IndicatorCandle GetCandle(int bar)
         {

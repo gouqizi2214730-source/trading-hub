@@ -35,7 +35,8 @@ public abstract class SkiaView : Control
         if (CornerRadius > 0)
         {
             float r = (float)CornerRadius;
-            canvas.ClipRoundRect(new SKRoundRect(new SKRect(0, 0, w, h), r, r), SKClipOperation.Intersect, antialias: true);
+            using var rr = new SKRoundRect(new SKRect(0, 0, w, h), r, r);
+            canvas.ClipRoundRect(rr, SKClipOperation.Intersect, antialias: true);
         }
 
         try

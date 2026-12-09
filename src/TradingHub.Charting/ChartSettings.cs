@@ -100,13 +100,29 @@ public sealed class ChartSettings
     /// <summary>Colores propios de este gráfico (fondo, velas, ejes…), por nombre del color del tema. Null = los de siempre.</summary>
     public Dictionary<string, uint>? Colors { get; set; }
 
+    private string? _cachedTzId;
+    private TimeZoneInfo? _cachedTz;
+
     public TimeZoneInfo TimeZone
     {
         get
         {
-            if (string.IsNullOrEmpty(TimeZoneId)) return TimeZoneInfo.Local;
-            try { return TimeZoneInfo.FindSystemTimeZoneById(TimeZoneId); }
-            catch { return TimeZoneInfo.Local; }
+            var id = TimeZoneId;
+            if (string.IsNullOrEmpty(id)) return TimeZoneInfo.Local;
+            if (_cachedTz != null && string.Equals(_cachedTzId, id, StringComparison.Ordinal)) return _cachedTz;
+            try
+            {
+                var tz = TimeZoneInfo.FindSystemTimeZoneById(id);
+                _cachedTzId = id;
+                _cachedTz = tz;
+                return tz;
+            }
+            catch
+            {
+                _cachedTzId = id;
+                _cachedTz = TimeZoneInfo.Local;
+                return TimeZoneInfo.Local;
+            }
         }
     }
 
