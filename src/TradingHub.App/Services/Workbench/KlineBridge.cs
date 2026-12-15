@@ -84,7 +84,7 @@ public static class KlineBridge
                 BinanceFeed.FuturesId => new BinanceFeed(futures: true),
                 BinanceFeed.SpotId => new BinanceFeed(futures: false),
                 BybitFeed.LinearId => new BybitFeed(),
-                _ => null,
+                _ => TradingHub.Feeds.Venues.CryptoVenues.Find(id)?.Create() as IKlineHistory,
             };
             if (created != null) Fallback[id] = created;
             return created;
@@ -93,7 +93,7 @@ public static class KlineBridge
 
     private static IKlineHistory? FeedFor(AppServices svc, string feedId, bool exact)
     {
-        var p = svc.Connections.Enabled.FirstOrDefault(x => x.MarketDataId == feedId && x.Kind is ConnectionKind.BinanceFutures or ConnectionKind.BinanceSpot or ConnectionKind.Bybit);
+        var p = svc.Connections.Enabled.FirstOrDefault(x => x.MarketDataId == feedId && x.IsPublicCryptoVenue);
         if (p != null)
         {
             try

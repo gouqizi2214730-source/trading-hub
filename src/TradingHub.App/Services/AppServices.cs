@@ -486,9 +486,11 @@ public sealed class AppServices
                 }
             }
 
-            // Bybit y Binance: claves o entorno nuevos → la cuenta se vuelve a crear con ellos la próxima vez que se pide
-            // (los datos de mercado siguen con el mismo feed: no dependen de las claves)
-            if (p.Kind is ConnectionKind.Bybit or ConnectionKind.BinanceFutures or ConnectionKind.BinanceSpot)
+            // Exchanges y brokers REST: claves o entorno nuevos → la cuenta se vuelve a crear la próxima vez que se pide
+            if (p.Kind is ConnectionKind.Bybit or ConnectionKind.BinanceFutures or ConnectionKind.BinanceSpot
+                or ConnectionKind.Exness or ConnectionKind.OkxSwap or ConnectionKind.OkxSpot
+                or ConnectionKind.BitgetFutures or ConnectionKind.BitgetSpot or ConnectionKind.GateFutures
+                or ConnectionKind.Alpaca or ConnectionKind.Oanda or ConnectionKind.InteractiveBrokers or ConnectionKind.Tradier)
                 foreach (var key in _realBrokers.Keys.Where(k => k.StartsWith(p.Id + "|", StringComparison.Ordinal)).ToList())
                 {
                     (_realBrokers[key] as IDisposable)?.Dispose();
@@ -692,6 +694,7 @@ public sealed class AppServices
                 TradingHub.Feeds.Bybit.BybitBroker by => ReferenceEquals(by.Data, data),
                 TradingHub.Feeds.Rithmic.RithmicBroker rb => ReferenceEquals(rb.Data, data),
                 TradingHub.Feeds.Tradovate.TradovateBroker tb => ReferenceEquals(tb.Data, data),
+                IWalletAccount wa => ReferenceEquals(wa.Data, data),
                 _ => false,
             };
             if (stale)
@@ -762,6 +765,26 @@ public sealed class AppServices
             else if (p.AllowRealOrders) yield return new AccountOption(p.Id, $"{p.Name} — REAL", true);
         }
 
+        // Exness (MT5/MetaApi), OKX, Bitget, Gate.io, Alpaca, OANDA, IBKR (Client Portal) y Tradier
+        foreach (var p in Connections.Enabled.Where(p => p.MarketDataId == data.Instrument.FeedId))
+        {
+            (bool ready, string demoLabel) = p.Kind switch
+            {
+                ConnectionKind.Exness => (p.ExnessMode == TradingHub.Feeds.Exness.ExnessMode.LocalMt5Bridge
+                    || (!string.IsNullOrWhiteSpace(p.ExnessMetaApiAccountId) && !string.IsNullOrWhiteSpace(Connections.GetSecret(p, "token"))), "demo"),
+                ConnectionKind.OkxSwap or ConnectionKind.OkxSpot or ConnectionKind.BitgetFutures or ConnectionKind.BitgetSpot => (!string.IsNullOrWhiteSpace(p.ApiKey), "demo"),
+                ConnectionKind.GateFutures => (!string.IsNullOrWhiteSpace(p.ApiKey), "testnet"),
+                ConnectionKind.Alpaca => (!string.IsNullOrWhiteSpace(p.ApiKey), "práctica"),
+                ConnectionKind.Oanda => (!string.IsNullOrWhiteSpace(Connections.GetSecret(p)), "práctica"),
+                ConnectionKind.Tradier => (!string.IsNullOrWhiteSpace(Connections.GetSecret(p)), "sandbox"),
+                ConnectionKind.InteractiveBrokers => (p.IbMode == TradingHub.Feeds.InteractiveBrokers.IbMode.ClientPortal, "paper"),
+                _ => (false, ""),
+            };
+            if (!ready) continue;
+            if (p.Testnet) yield return new AccountOption(p.Id, $"{p.Name} ({demoLabel})", false);
+            else if (p.AllowRealOrders) yield return new AccountOption(p.Id, $"{p.Name} — REAL", true);
+        }
+
         // cuentas de Tradovate: operan cualquier futuro de CME, también desde un gráfico de Rithmic
         if (IsCmeFuture(data.Instrument))
             foreach (var p in Connections.Enabled.Where(p => p.Kind == ConnectionKind.Tradovate && !string.IsNullOrWhiteSpace(p.TradovateUser)))
@@ -798,6 +821,7 @@ public sealed class AppServices
                 case TradingHub.Feeds.Bybit.BybitBroker by when !ReferenceEquals(by.Data, data): by.RebindData(data); break;
                 case TradingHub.Feeds.Rithmic.RithmicBroker rb when !ReferenceEquals(rb.Data, data): rb.RebindData(data); break;
                 case TradingHub.Feeds.Tradovate.TradovateBroker tb when !ReferenceEquals(tb.Data, data): tb.RebindData(data); break;
+                case IWalletAccount wa when !ReferenceEquals(wa.Data, data): wa.RebindData(data); break;
             }
 
             return b;
@@ -835,9 +859,50 @@ public sealed class AppServices
             return bb;
         }
 
+        IRestBrokerAdapter? adapter = p.Kind switch
+        {
+            ConnectionKind.Exness => new TradingHub.Feeds.Exness.ExnessAccountClient(Connections.ExnessSettingsOf(p)),
+            ConnectionKind.OkxSwap or ConnectionKind.OkxSpot => new TradingHub.Feeds.Venues.OkxAccountClient(Connections.OkxSettingsOf(p)),
+            ConnectionKind.BitgetFutures or ConnectionKind.BitgetSpot => new TradingHub.Feeds.Venues.BitgetAccountClient(Connections.BitgetSettingsOf(p)),
+            ConnectionKind.GateFutures => new TradingHub.Feeds.Venues.GateAccountClient(Connections.GateSettingsOf(p)),
+            ConnectionKind.Alpaca => new TradingHub.Feeds.Alpaca.AlpacaAccountClient(Connections.AlpacaSettingsOf(p)),
+            ConnectionKind.Oanda => new TradingHub.Feeds.Oanda.OandaAccountClient(Connections.OandaSettingsOf(p)),
+            ConnectionKind.InteractiveBrokers when p.IbMode == TradingHub.Feeds.InteractiveBrokers.IbMode.ClientPortal => new TradingHub.Feeds.InteractiveBrokers.IbAccountClient(Connections.IbSettingsOf(p)),
+            ConnectionKind.Tradier => new TradingHub.Feeds.Tradier.TradierAccountClient(Connections.TradierSettingsOf(p)),
+            _ => null,
+        };
+        if (adapter != null)
+        {
+            string demoLabel = p.Kind switch
+            {
+                ConnectionKind.GateFutures => "testnet",
+                ConnectionKind.Alpaca or ConnectionKind.Oanda => "práctica",
+                ConnectionKind.Tradier => "sandbox",
+                ConnectionKind.InteractiveBrokers => "paper",
+                _ => "demo",
+            };
+            b = new RestTradingBroker(data, adapter, p.Testnet ? $"{p.Name} ({demoLabel})" : $"{p.Name} — REAL");
+            _realBrokers[key] = b;
+            return b;
+        }
+
         b = new BinanceBroker(data, Connections.BinanceSettingsOf(p), p.Testnet ? $"{p.Name} (testnet)" : $"{p.Name} — REAL");
         _realBrokers[key] = b;
         return b;
+    }
+
+    /// <summary>Último patrimonio conocido en memoria para una cuenta REST activa (para el cálculo de riesgo porcentual).</summary>
+    internal decimal? CachedBrokerEquity(string accountId)
+    {
+        if (string.IsNullOrEmpty(accountId) || accountId == AccountCenter.SimId) return null;
+        string prefix = accountId + "|";
+        foreach (var kv in _realBrokers)
+        {
+            if (kv.Key.StartsWith(prefix, StringComparison.Ordinal) && kv.Value is IWalletAccount { Wallet.Equity: > 0 } wa)
+                return wa.Wallet.Equity;
+        }
+
+        return null;
     }
 
     /// <summary>Cómo se llama cada entorno de Bybit en la interfaz.</summary>

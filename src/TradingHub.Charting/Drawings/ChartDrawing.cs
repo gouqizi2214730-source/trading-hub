@@ -41,6 +41,13 @@ public enum LineStyleKind
     Dotted,
 }
 
+/// <summary>Cómo se dimensiona una posición larga/corta dibujada: por % de cuenta o monto fijo de riesgo.</summary>
+public enum PositionRiskMode
+{
+    Percent,
+    Amount,
+}
+
 /// <summary>Punto anclado en el tiempo y el precio (sobrevive a cambios de período).</summary>
 public struct ChartPoint
 {
@@ -115,12 +122,19 @@ public sealed class ChartDrawing
     public decimal Quantity { get; set; }
 
     /// <summary>
-    /// Posición larga/corta, como en TradingView: tamaño de la cuenta y riesgo en % de ella. Con los dos, la cantidad sale
-    /// sola (riesgo ÷ distancia al stop) y tiene prioridad sobre <see cref="Quantity"/>.
+    /// Posición larga/corta, como en TradingView: tamaño de la cuenta y riesgo en % de ella (o monto fijo).
+    /// Con el riesgo configurado, la cantidad sale sola (riesgo ÷ distancia al stop ÷ valor del punto) y tiene
+    /// prioridad sobre <see cref="Quantity"/>.
     /// </summary>
     public decimal AccountSize { get; set; }
 
     public decimal RiskPercent { get; set; } = 1;
+
+    /// <summary>Modo de riesgo para posición larga/corta: porcentaje de la cuenta o monto fijo.</summary>
+    public PositionRiskMode RiskMode { get; set; } = PositionRiskMode.Percent;
+
+    /// <summary>Riesgo máximo fijo en moneda (usado cuando <see cref="RiskMode"/> es <see cref="PositionRiskMode.Amount"/>).</summary>
+    public decimal RiskAmount { get; set; }
 
     /// <summary>VWAP anclado: bandas de desvío (× σ, 0 = sin banda).</summary>
     public double Band1 { get; set; } = 1;
@@ -140,13 +154,25 @@ public sealed class ChartDrawing
     [System.Text.Json.Serialization.JsonIgnore]
     public TradeDrawingCalc Calc => _calc;
 
-    /// <summary>Cantidad que usa la posición: la que sale del riesgo (si hay cuenta) o la escrita.</summary>
-    public decimal EffectiveQuantity(decimal volumeStep = 0)
+    /// <summary>Presupuesto de riesgo configurado en el dibujo (0 si usa cantidad manual).</summary>
+    public decimal EffectiveRiskBudget()
     {
-        if (!IsPosition || Points.Count < 3 || AccountSize <= 0 || RiskPercent <= 0) return Quantity;
+        if (!IsPosition) return 0m;
+        if (RiskMode == PositionRiskMode.Amount && RiskAmount > 0) return RiskAmount;
+        if (AccountSize > 0 && RiskPercent > 0) return AccountSize * RiskPercent / 100m;
+        return 0m;
+    }
+
+    /// <summary>Cantidad que usa la posición: la que sale del riesgo (si está configurado) o la escrita.</summary>
+    public decimal EffectiveQuantity(decimal volumeStep = 0, decimal pointValue = 1)
+    {
+        if (!IsPosition || Points.Count < 3) return Quantity;
+        decimal budget = EffectiveRiskBudget();
+        if (budget <= 0) return Quantity;
         decimal dist = (decimal)Math.Abs(Points[0].Price - Points[2].Price);
         if (dist <= 0) return Quantity;
-        decimal q = AccountSize * RiskPercent / 100m / dist;
+        decimal pv = pointValue > 0 ? pointValue : 1m;
+        decimal q = budget / (dist * pv);
         return volumeStep > 0 ? Math.Floor(q / volumeStep) * volumeStep : Math.Round(q, 6);
     }
 
@@ -250,6 +276,8 @@ public sealed class ChartDrawing
         Quantity = src.Quantity;
         AccountSize = src.AccountSize;
         RiskPercent = src.RiskPercent;
+        RiskMode = src.RiskMode;
+        RiskAmount = src.RiskAmount;
         Band1 = src.Band1;
         Band2 = src.Band2;
         ProfileRows = src.ProfileRows;
@@ -853,7 +881,10 @@ public sealed class ChartDrawing
         var profit = new SKRect(x0, Math.Min(yE, yT), x1, Math.Max(yE, yT));
         var risk = new SKRect(x0, Math.Min(yE, yS), x1, Math.Max(yE, yS));
         var (status, outcome, exitBar, exitPrice) = PositionResult(series);
-        decimal qty = EffectiveQuantity(series.Instrument.VolumeStep);
+        var inst = series.Instrument;
+        decimal pvDec = inst.PointValue > 0 ? inst.PointValue : 1m;
+        double pv = (double)pvDec;
+        decimal qty = EffectiveQuantity(inst.VolumeStep, pvDec);
         using var fill = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
         fill.Color = theme.UpCandle.WithAlpha(outcome == 1 ? (byte)70 : (byte)38);
         canvas.DrawRect(profit, fill);
@@ -882,14 +913,13 @@ public sealed class ChartDrawing
             canvas.DrawLine(x0, yE, xe, yX, dash);
         }
 
-        var inst = series.Instrument;
         double tick = inst.TickSize > 0 ? (double)inst.TickSize : 0;
         double reward = Math.Abs(target - entry), riskAmt = Math.Abs(entry - stop);
         double rr = riskAmt > 0 ? reward / riskAmt : 0;
         var ic = CultureInfo.InvariantCulture;
         string Ticks(double d) => tick > 0 ? $" · {Math.Round(d / tick).ToString("0", ic)} ticks" : "";
         string Pct(double d) => entry != 0 ? $" · {(d / entry * 100).ToString("0.00", ic)}%" : "";
-        string Money(double d) => qty > 0 ? $" · {((double)qty * d).ToString("0.00", ic)}" : "";
+        string Money(double d) => qty > 0 ? $" · {((double)qty * d * pv).ToString("0.00", ic)}" : "";
         // las etiquetas se centran en la parte visible de la caja
         var plotRect = main.Rect;
         float vx0 = Math.Max(x0, plotRect.Left), vx1 = Math.Min(x1, plotRect.Right);
@@ -900,17 +930,44 @@ public sealed class ChartDrawing
         // la etiqueta del objetivo va del lado de afuera (arriba en la larga, abajo en la corta)
         DrawBox(canvas, font, cx, isLong ? yT - boxH - 4 : yT + 4, theme.UpCandle, tl);
         DrawBox(canvas, font, cx, isLong ? yS + 4 : yS - boxH - 4, theme.DownCandle, sl);
-        string mid = $"{(isLong ? "Larga" : "Corta")} {Format(entry, decimals)} · R:R {rr.ToString("0.00", ic)}" + (qty > 0 ? $" · Cant {qty.ToString("0.########", ic)}" : "") + (status.Length > 0 ? $" · {status}" : "");
+        decimal riskBudget = EffectiveRiskBudget();
+        string riskTag = riskBudget > 0 ? $" · Riesgo {riskBudget.ToString("0.##", ic)}" : "";
+        string mid = $"{(isLong ? "Larga" : "Corta")} {Format(entry, decimals)} · R:R {rr.ToString("0.00", ic)}" + (qty > 0 ? $" · Cant {qty.ToString("0.########", ic)}" : "") + riskTag + (status.Length > 0 ? $" · {status}" : "");
         var midCol = outcome == 1 ? theme.UpCandle : outcome == -1 ? theme.DownCandle : SKColors.White;
         if (exitBar >= 0)
         {
             // resultado: cerrada (tocó algo) o abierta (al último precio)
             string pl = (pnlPoints >= 0 ? "+" : "−") + Format(Math.Abs(pnlPoints), decimals) + Pct(Math.Abs(pnlPoints)).Replace(" · ", " (") + (entry != 0 ? ")" : "")
-                        + (qty > 0 ? $" = {(pnlPoints >= 0 ? "+" : "−")}{((double)qty * Math.Abs(pnlPoints)).ToString("0.00", ic)}" : "");
+                        + (qty > 0 ? $" = {(pnlPoints >= 0 ? "+" : "−")}{((double)qty * Math.Abs(pnlPoints) * pv).ToString("0.00", ic)}" : "");
             DrawBox(canvas, font, cx, yE - boxH / 2, midCol, mid, outcome == 0 ? $"P/G abierta {pl}" : $"P/G cerrada {pl}");
         }
         else DrawBox(canvas, font, cx, yE - boxH / 2, midCol, mid);
+
+        // botón directo "Orden" en la línea de entrada para ejecutar por riesgo desde el gráfico
+        var hitState = HitState(series);
+        if (Selected && yE >= plotRect.Top + 10 && yE <= plotRect.Bottom - 10)
+        {
+            string btnText = isLong ? "Orden Compra ▸" : "Orden Venta ▸";
+            float bw = RenderContext.MeasureWidth(font, btnText) + 14;
+            float bh = font.Spacing + 6;
+            float bx = Math.Clamp(Math.Min(x1, plotRect.Right - 8) - bw, plotRect.Left + 8, plotRect.Right - bw - 8);
+            var btnRect = new SKRect(bx, yE - bh / 2, bx + bw, yE + bh / 2);
+            var accent = isLong ? theme.UpCandle : theme.DownCandle;
+            fill.Color = accent;
+            canvas.DrawRoundRect(btnRect, 4, 4, fill);
+            using var txt = new SKPaint { IsAntialias = true, Color = SKColors.Black };
+            canvas.DrawUiText(btnText, btnRect.Left + 7, btnRect.MidY - font.Metrics.Ascent / 2 - font.Metrics.Descent / 2, font, txt);
+            hitState.OrderButtonRect = btnRect;
+        }
+        else
+        {
+            hitState.OrderButtonRect = null;
+        }
     }
+
+    /// <summary>Rectángulo del botón rápido «Orden» dibujado sobre una posición larga/corta (null si no está visible).</summary>
+    public SKRect? PositionOrderButtonRect(CandleSeries series) =>
+        IsPosition && _hitBySeries.TryGetValue(series, out var st) ? st.OrderButtonRect : null;
 
     // ------------------------------------------------------------------ VWAP anclado y perfil de rango fijo
     // Estado geométrico aislado por serie (evita corrupción de hit-test al compartir dibujos entre múltiples gráficos)
@@ -918,6 +975,7 @@ public sealed class ChartDrawing
     {
         public readonly List<SKPoint> VwapPath = new();
         public SKRect? ProfileRect;
+        public SKRect? OrderButtonRect;
     }
 
     private ConditionalWeakTable<CandleSeries, HitGeometryState> _hitBySeries = new();

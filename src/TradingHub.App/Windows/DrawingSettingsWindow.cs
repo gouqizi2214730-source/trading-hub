@@ -336,28 +336,65 @@ public sealed class DrawingSettingsWindow : Window
             _d.Quantity = qty.Value ?? 0;
             Changed();
         };
-        // como en TradingView: tamaño de la cuenta + riesgo en % → la cantidad sale sola (riesgo ÷ distancia al stop)
-        var sized = new TextBlock { Classes = { "muted" } };
-        void UpdateSized()
-        {
-            decimal q = _d.EffectiveQuantity(_instrument.VolumeStep);
-            sized.Text = _d.AccountSize > 0 && _d.RiskPercent > 0
-                ? $"Cantidad por riesgo: {q.ToString("0.########", CultureInfo.InvariantCulture)} (arriesga {(_d.AccountSize * _d.RiskPercent / 100m).ToString("0.##", CultureInfo.InvariantCulture)})"
-                : "";
-            qty.IsEnabled = !(_d.AccountSize > 0 && _d.RiskPercent > 0);
-        }
+        // como en TradingView / OpenBar: riesgo fijo ($) o % de la cuenta → la cantidad sale sola (riesgo ÷ distancia al stop ÷ valor del punto)
+        var sized = new TextBlock { Classes = { "muted" }, TextWrapping = TextWrapping.Wrap };
+        var riskModeBox = new ComboBox { MinWidth = 160 };
+        riskModeBox.Items.Add(new ComboBoxItem { Content = "Porcentaje de cuenta (%)", Tag = PositionRiskMode.Percent });
+        riskModeBox.Items.Add(new ComboBoxItem { Content = "Monto fijo de riesgo ($)", Tag = PositionRiskMode.Amount });
+        riskModeBox.SelectedIndex = _d.RiskMode == PositionRiskMode.Amount ? 1 : 0;
 
         var account = new NumericUpDown { Value = _d.AccountSize, Minimum = 0, Increment = 100, FormatString = "0.##", MinWidth = 160, NumberFormat = CultureInfo.InvariantCulture.NumberFormat };
+        var riskPct = new NumericUpDown { Value = _d.RiskPercent, Minimum = 0, Maximum = 100, Increment = 0.5m, FormatString = "0.##", MinWidth = 160, NumberFormat = CultureInfo.InvariantCulture.NumberFormat };
+        var riskAmt = new NumericUpDown { Value = _d.RiskAmount, Minimum = 0, Increment = 25, FormatString = "0.##", MinWidth = 160, NumberFormat = CultureInfo.InvariantCulture.NumberFormat };
+        var accountRow = Labeled("Cuenta", account);
+        var riskPctRow = Labeled("Riesgo (%)", riskPct);
+        var riskAmtRow = Labeled("Riesgo fijo ($)", riskAmt);
+
+        void UpdateSized()
+        {
+            bool byAmount = _d.RiskMode == PositionRiskMode.Amount;
+            accountRow.IsVisible = !byAmount;
+            riskPctRow.IsVisible = !byAmount;
+            riskAmtRow.IsVisible = byAmount;
+            decimal pv = _instrument.PointValue > 0 ? _instrument.PointValue : 1m;
+            decimal budget = _d.EffectiveRiskBudget();
+            decimal q = _d.EffectiveQuantity(_instrument.VolumeStep, pv);
+            decimal dist = (decimal)Math.Abs(_d.Points[0].Price - _d.Points[2].Price);
+            decimal actualRisk = q * dist * pv;
+            sized.Text = budget > 0
+                ? $"Cantidad por riesgo: {q.ToString("0.########", CultureInfo.InvariantCulture)} (arriesga {actualRisk.ToString("0.##", CultureInfo.InvariantCulture)} / {budget.ToString("0.##", CultureInfo.InvariantCulture)})"
+                : "";
+            qty.IsEnabled = budget <= 0;
+        }
+
+        riskModeBox.SelectionChanged += (_, _) =>
+        {
+            if (riskModeBox.SelectedItem is not ComboBoxItem { Tag: PositionRiskMode m }) return;
+            _d.RiskMode = m;
+            if (m == PositionRiskMode.Amount && _d.RiskAmount <= 0)
+            {
+                _d.RiskAmount = 100m;
+                riskAmt.Value = 100m;
+            }
+
+            UpdateSized();
+            Changed();
+        };
         account.ValueChanged += (_, _) =>
         {
             _d.AccountSize = account.Value ?? 0;
             UpdateSized();
             Changed();
         };
-        var riskPct = new NumericUpDown { Value = _d.RiskPercent, Minimum = 0, Maximum = 100, Increment = 0.5m, FormatString = "0.##", MinWidth = 160, NumberFormat = CultureInfo.InvariantCulture.NumberFormat };
         riskPct.ValueChanged += (_, _) =>
         {
             _d.RiskPercent = riskPct.Value ?? 0;
+            UpdateSized();
+            Changed();
+        };
+        riskAmt.ValueChanged += (_, _) =>
+        {
+            _d.RiskAmount = riskAmt.Value ?? 0;
             UpdateSized();
             Changed();
         };
@@ -367,12 +404,14 @@ public sealed class DrawingSettingsWindow : Window
             Labeled("Entrada", entry),
             Labeled("Objetivo", target),
             Labeled("Stop", stop),
-            Labeled("Cuenta", account),
-            Labeled("Riesgo (%)", riskPct),
+            Labeled("Cálculo de riesgo", riskModeBox),
+            accountRow,
+            riskPctRow,
+            riskAmtRow,
             sized,
             Labeled("Cantidad", qty),
             rr,
-            Note("Con cuenta y riesgo, la cantidad sale sola (como en TradingView); si no, escribila. Desde la entrada hasta donde terminó se sombrea el recorrido con su resultado: cerrada si tocó el objetivo o el stop, abierta al último precio si no."));
+            Note("Con riesgo fijo o % de cuenta, la cantidad se calcula sola respetando el paso de volumen y el valor del punto. Luego podés ejecutar la orden directo desde el botón «Orden» del dibujo o clic derecho."));
     }
 
     private NumericUpDown Num(decimal value, decimal min, decimal max, decimal step, string format, Action<decimal> set)

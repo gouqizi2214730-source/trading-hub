@@ -1,3 +1,5 @@
+using TradingHub.Market;
+
 namespace TradingHub.Feeds;
 
 /// <summary>Suscripción que puede forzar una reconexión al instante (lo que se perdió se rellena solo).</summary>
@@ -100,6 +102,14 @@ public sealed class LiveSubscription : IDisposable, IReconnectable
     /// <summary>Espera entre intentos: el primero al toque y después cada vez más (hasta 30 s).</summary>
     public static TimeSpan Backoff(int failures) =>
         failures <= 0 ? TimeSpan.FromMilliseconds(300) : TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, failures - 1)));
+
+    /// <summary>Crea una suscripción y arranca su bucle en segundo plano.</summary>
+    public static LiveSubscription Start(Instrument instrument, IMarketDataSink sink, Func<LiveSubscription, CancellationToken, Task> run)
+    {
+        var sub = new LiveSubscription(string.IsNullOrEmpty(instrument.Exchange) ? instrument.FeedId : instrument.Exchange, (st, msg) => sink.OnStatus(instrument, st, msg));
+        _ = Task.Run(() => run(sub, sub.Token));
+        return sub;
+    }
 
     public void Dispose() => _cts.Cancel();
 }

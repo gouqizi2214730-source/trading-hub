@@ -47,6 +47,21 @@ public sealed class ChartTab
     /// <summary>Cantidad para operar desde este gráfico (Chart Trader, DOM y atajos cuando es el activo).</summary>
     public decimal Quantity { get; set; }
 
+    /// <summary>Si está activo el modo «por riesgo» (以损定仓): calcula la cantidad a partir del riesgo y el SL.</summary>
+    public bool RiskSizingEnabled { get; set; }
+
+    /// <summary>Cómo se mide el riesgo por operación: monto fijo ($) o porcentaje del capital (%).</summary>
+    public RiskSizingMode RiskMode { get; set; } = RiskSizingMode.FixedAmount;
+
+    /// <summary>Riesgo máximo fijo por operación en moneda (cuando <see cref="RiskMode"/> es monto fijo).</summary>
+    public decimal RiskAmount { get; set; } = 100m;
+
+    /// <summary>Riesgo máximo por operación en % del capital (cuando <see cref="RiskMode"/> es porcentaje).</summary>
+    public decimal RiskPercent { get; set; } = 1m;
+
+    /// <summary>Capital manual para el cálculo por % (0 = toma el saldo actual de la cuenta).</summary>
+    public decimal RiskEquityOverride { get; set; }
+
     /// <summary>Cross trading: instrumento donde se ejecutan las órdenes de este gráfico (null = el del gráfico).</summary>
     public string? CrossSymbol { get; set; }
 
@@ -516,6 +531,7 @@ public sealed partial class TradingView : UserControl
             Activate(chart);
             if (chart.View.Controller is { } ctl)
             {
+                ctl.OrderMode = ChartOrderMode.Off;
                 ctl.ActiveTool = kind;
                 if (ctl.KeepTool != kind) ctl.KeepTool = null;
                 chart.View.Focus();
@@ -525,6 +541,7 @@ public sealed partial class TradingView : UserControl
         {
             Activate(chart);
             if (chart.View.Controller is not { } ctl) return;
+            ctl.OrderMode = ChartOrderMode.Off;
             ctl.ActiveTool = kind;
             ctl.KeepTool = kind;
             tools.MarkKept(kind);
@@ -684,6 +701,15 @@ public sealed partial class TradingView : UserControl
         view.DrawingDoubleClicked += d => EditDrawing(chart, d);
         view.OrderDragged += (o, price) => _ = MoveOrderAsync(chart, o, price);
         view.BracketDropped += (d, price) => _ = OnBracketDroppedAsync(chart, d, price);
+        view.QuickOrderRequested += (price, pt) => ShowQuickOrderMenu(chart, price, pt);
+        view.DirectOrderRequested += (type, dir, price) => _ = TradeAsync(chart, type, dir, price);
+        view.OrderCancelRequested += o => _ = CancelOrderFromChartAsync(chart, o);
+        view.OrderEditRequested += o => _ = EditOrderAsync(chart, o);
+        view.PendingBracketRemoveRequested += (pb, idx) => RemovePendingFromChart(chart, pb, idx);
+        view.PositionActionRequested += action => _ = HandlePositionActionAsync(chart, action);
+        view.PositionDrawingOrderRequested += d => _ = ExecutePositionDrawingAsync(chart, d, marketEntry: false);
+        view.RiskPositionDropRequested += (mode, price, time) => DropRiskPositionDrawing(chart, mode, price, time);
+        view.OrderModeChanged += _ => OnChartOrderModeChanged(chart);
         return chart;
     }
 
@@ -807,6 +833,7 @@ public sealed partial class TradingView : UserControl
             model.Account = AccountOf(tab) ?? _svc.AccountFor(data, tab.AccountId);
             model.Brackets = _svc.BracketsFor(model.Account);
             tab.Trader?.Rebind();
+            SyncChartDirectOrderInfo(tab);
             Workspace.LoadDrawings(tab);
             // la del gráfico (si se eligió) o, en un gráfico nuevo, «todo el historial» si así está la conexión
             double wanted = tab.HistoryHours != 0 ? tab.HistoryHours : profile.HistoryHours == ChartToolbar.AllHistory ? ChartToolbar.AllHistory : 0;

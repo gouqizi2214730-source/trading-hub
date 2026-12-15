@@ -52,6 +52,10 @@ public sealed class PendingBracket
     /// <summary>Objetivos: distancia a favor en ticks y porcentaje de la posición.</summary>
     public List<BracketTarget> Targets { get; } = new();
 
+    /// <summary>Precios exactos opcionales (p. ej. al ejecutar desde un dibujo de posición): prevalecen sobre ticks si siguen válidos.</summary>
+    public decimal? FixedStopPrice { get; set; }
+    public decimal? FixedTargetPrice { get; set; }
+
     public decimal EntryPrice => Entry.Type == OrderTypes.Stop ? Entry.TriggerPrice : Entry.Price;
 
     /// <summary>+1 si la entrada compra (posición larga), −1 si vende.</summary>
@@ -329,12 +333,50 @@ public sealed class BracketManager : IDisposable
         var pb = _pending.FirstOrDefault(p => Same(p.Entry, order));
         if (pb != null)
         {
+            pb.FixedStopPrice = null;
+            pb.FixedTargetPrice = null;
             pb.Entry = Account.Replace(order, price, order.Unfilled);
             return $"Orden movida a {Inst.FormatPrice(price)} (el stop y los objetivos la siguen)";
         }
 
         Account.Modify(order, price);
         return $"Orden movida a {Inst.FormatPrice(price)}";
+    });
+
+    /// <summary>Modifica precio y cantidad de una orden activa (stop, objetivo, entrada con brackets u orden suelta).</summary>
+    public string ModifyOrder(Order order, decimal newPrice, decimal newQuantity) => Run(() =>
+    {
+        newPrice = Inst.RoundPrice(newPrice);
+        newQuantity = RoundQty(newQuantity);
+        if (newPrice <= 0) return "El precio debe ser mayor a cero.";
+        if (newQuantity <= 0) return "La cantidad debe ser mayor a cero.";
+
+        var role = _stops.Any(s => Same(s, order)) ? BracketRole.StopLoss : _targets.Any(t => Same(t, order)) ? BracketRole.Target : BracketRole.None;
+        if (role != BracketRole.None)
+        {
+            if (Validate(role, newPrice, Math.Sign(Volume), Account.LastPrice) is { } err) return err;
+            var list = role == BracketRole.StopLoss ? _stops : _targets;
+            var tracked = list.First(s => Same(s, order));
+            var live = Live(tracked) ?? order;
+            Swap(list, tracked, Account.Replace(live, newPrice, newQuantity));
+            return $"{(role == BracketRole.StopLoss ? "Stop" : "Objetivo")} actualizado: {Fmt(newQuantity)} @ {Inst.FormatPrice(newPrice)}";
+        }
+
+        var pb = _pending.FirstOrDefault(p => Same(p.Entry, order));
+        if (pb != null)
+        {
+            if (newPrice != PriceOf(order))
+            {
+                pb.FixedStopPrice = null;
+                pb.FixedTargetPrice = null;
+            }
+
+            pb.Entry = Account.Replace(order, newPrice, newQuantity);
+            return $"Orden actualizada: {Fmt(newQuantity)} @ {Inst.FormatPrice(newPrice)}";
+        }
+
+        Account.Replace(order, newPrice, newQuantity);
+        return $"Orden actualizada: {Fmt(newQuantity)} @ {Inst.FormatPrice(newPrice)}";
     });
 
     /// <summary>Cambia la cantidad de un objetivo a una fracción de la posición (los demás se achican si hace falta).</summary>
@@ -410,7 +452,7 @@ public sealed class BracketManager : IDisposable
         return PlaceBrackets(Math.Sign(v), EntryPrice, Template.StopTicks, Template.Targets);
     }
 
-    private string PlaceBrackets(int side, decimal entry, int? stopTicks, IReadOnlyList<BracketTarget> targets)
+    private string PlaceBrackets(int side, decimal entry, int? stopTicks, IReadOnlyList<BracketTarget> targets, decimal? fixedStopPrice = null, decimal? fixedTargetPrice = null)
     {
         decimal abs = Math.Abs(Volume);
         decimal last = Account.LastPrice;
@@ -418,9 +460,9 @@ public sealed class BracketManager : IDisposable
         var skipped = new List<string>();
         int placed = 0;
 
-        if (stopTicks is > 0)
+        if (fixedStopPrice is > 0 || stopTicks is > 0)
         {
-            decimal sp = Inst.RoundPrice(entry - side * stopTicks.Value * Inst.TickSize);
+            decimal sp = Inst.RoundPrice(fixedStopPrice is > 0 ? fixedStopPrice.Value : entry - side * stopTicks!.Value * Inst.TickSize);
             if (Validate(BracketRole.StopLoss, sp, side, last) == null)
             {
                 _stops.Add(Account.Exit(OrderTypes.Stop, exit, abs, sp, "SL"));
@@ -430,26 +472,39 @@ public sealed class BracketManager : IDisposable
         }
 
         var valid = targets.Where(t => t.Ticks > 0 && t.Percent > 0).OrderBy(t => t.Ticks).ToList();
-        decimal remaining = abs;
-        decimal totalPct = valid.Sum(t => t.Percent);
-        for (int i = 0; i < valid.Count && remaining > 0; i++)
+        if (valid.Count == 0 && fixedTargetPrice is > 0)
         {
-            var t = valid[i];
-            bool lastOne = i == valid.Count - 1;
-            // el último objetivo se lleva el resto si los porcentajes suman 100
-            decimal qty = lastOne && totalPct >= 100 ? remaining : RoundQty(abs * t.Percent / 100m);
-            qty = Math.Min(qty, remaining);
-            if (qty <= 0) continue;
-            decimal tp = Inst.RoundPrice(entry + side * t.Ticks * Inst.TickSize);
-            if (Validate(BracketRole.Target, tp, side, last) != null)
+            decimal tp = Inst.RoundPrice(fixedTargetPrice.Value);
+            if (Validate(BracketRole.Target, tp, side, last) == null)
             {
-                skipped.Add($"objetivo {i + 1}");
-                continue;
+                _targets.Add(Account.Exit(OrderTypes.Limit, exit, abs, tp, "TP"));
+                placed++;
             }
+            else skipped.Add("objetivo 1");
+        }
+        else
+        {
+            decimal remaining = abs;
+            decimal totalPct = valid.Sum(t => t.Percent);
+            for (int i = 0; i < valid.Count && remaining > 0; i++)
+            {
+                var t = valid[i];
+                bool lastOne = i == valid.Count - 1;
+                // el último objetivo se lleva el resto si los porcentajes suman 100
+                decimal qty = lastOne && totalPct >= 100 ? remaining : RoundQty(abs * t.Percent / 100m);
+                qty = Math.Min(qty, remaining);
+                if (qty <= 0) continue;
+                decimal tp = Inst.RoundPrice(valid.Count == 1 && fixedTargetPrice is > 0 ? fixedTargetPrice.Value : entry + side * t.Ticks * Inst.TickSize);
+                if (Validate(BracketRole.Target, tp, side, last) != null)
+                {
+                    skipped.Add($"objetivo {i + 1}");
+                    continue;
+                }
 
-            _targets.Add(Account.Exit(OrderTypes.Limit, exit, qty, tp, "TP"));
-            remaining -= qty;
-            placed++;
+                _targets.Add(Account.Exit(OrderTypes.Limit, exit, qty, tp, "TP"));
+                remaining -= qty;
+                placed++;
+            }
         }
 
         string msg = placed > 0 ? $"Stop y objetivos puestos ({placed} órdenes)" : "No se puso ningún stop ni objetivo";
@@ -469,10 +524,97 @@ public sealed class BracketManager : IDisposable
             _pending.Add(pb);
         }
 
+        pb.FixedStopPrice = null;
+        pb.FixedTargetPrice = null;
         pb.StopTicks = Template.StopTicks > 0 ? Template.StopTicks : null;
         pb.Targets.Clear();
         pb.Targets.AddRange(Template.Targets.Where(t => t.Ticks > 0 && t.Percent > 0).Select(t => new BracketTarget { Ticks = t.Ticks, Percent = t.Percent }));
         return pb;
+    });
+
+    /// <summary>Adjunta niveles explícitos de stop y/o objetivo a una orden de entrada pendiente.</summary>
+    public PendingBracket AttachExplicit(Order entry, decimal? stopPrice, decimal? targetPrice) => Run(() => AttachExplicitCore(entry, stopPrice, targetPrice, PriceOf(entry)));
+
+    private PendingBracket AttachExplicitCore(Order entry, decimal? stopPrice, decimal? targetPrice, decimal referenceEntry)
+    {
+        var pb = _pending.FirstOrDefault(p => Same(p.Entry, entry));
+        if (pb == null)
+        {
+            pb = new PendingBracket { Entry = entry };
+            _pending.Add(pb);
+        }
+
+        decimal entryPx = referenceEntry > 0 ? referenceEntry : (Account.LastPrice > 0 ? Account.LastPrice : PriceOf(entry));
+        decimal tick = Inst.TickSize > 0 ? Inst.TickSize : 0.01m;
+        int side = pb.Side;
+        pb.StopTicks = null;
+        pb.FixedStopPrice = null;
+        pb.Targets.Clear();
+        pb.FixedTargetPrice = null;
+
+        if (stopPrice is > 0)
+        {
+            decimal sp = Inst.RoundPrice(stopPrice.Value);
+            int st = entryPx > 0 ? (int)Math.Round((entryPx - sp) / tick) * side : 0;
+            if (st > 0)
+            {
+                pb.StopTicks = st;
+                pb.FixedStopPrice = sp;
+            }
+        }
+
+        if (targetPrice is > 0)
+        {
+            decimal tp = Inst.RoundPrice(targetPrice.Value);
+            int tt = entryPx > 0 ? (int)Math.Round((tp - entryPx) / tick) * side : 0;
+            if (tt > 0)
+            {
+                pb.Targets.Add(new BracketTarget { Ticks = tt, Percent = 100 });
+                pb.FixedTargetPrice = tp;
+            }
+        }
+
+        return pb;
+    }
+
+    /// <summary>
+    /// Envía una orden de entrada (mercado, límite o stop) con stop loss y objetivo explícitos sin que la plantilla
+    /// automática interfiera. Si la orden se llena en el acto (mercado o límite agresiva), los brackets explícitos
+    /// se colocan de inmediato; si queda abierta, quedan adjuntos y visibles en el gráfico.
+    /// </summary>
+    public (Order? Order, string Message) SubmitEntryWithExplicitBrackets(
+        OrderTypes type,
+        OrderDirections dir,
+        decimal quantity,
+        decimal entryPrice,
+        decimal? stopPrice,
+        decimal? targetPrice,
+        string comment = "") => Run(() =>
+    {
+        decimal qty = RoundQty(quantity);
+        if (qty <= 0) return ((Order?)null, "La cantidad quedó en cero.");
+        decimal px = entryPrice > 0 ? Inst.RoundPrice(entryPrice) : 0m;
+        decimal? sp = stopPrice is > 0 ? Inst.RoundPrice(stopPrice.Value) : null;
+        decimal? tp = targetPrice is > 0 ? Inst.RoundPrice(targetPrice.Value) : null;
+
+        Order order = type switch
+        {
+            OrderTypes.Market => Account.Market(dir, qty, comment),
+            OrderTypes.Limit => Account.Limit(dir, qty, px, comment),
+            _ => Account.Stop(dir, qty, px, comment),
+        };
+
+        if (order.State == OrderStates.Failed)
+            return ((Order?)order, Account.LastError ?? "La orden fue rechazada.");
+
+        decimal refEntry = type == OrderTypes.Market
+            ? (order.Price > 0 ? order.Price : (Account.Position.AveragePrice > 0 ? Account.Position.AveragePrice : (Account.LastPrice > 0 ? Account.LastPrice : px)))
+            : px;
+
+        if (sp != null || tp != null)
+            AttachExplicitCore(order, sp, tp, refEntry);
+
+        return ((Order?)order, "");
     });
 
     /// <summary>
@@ -496,10 +638,12 @@ public sealed class BracketManager : IDisposable
         {
             if (ticks >= 0) return "El stop va del lado de la pérdida de la orden.";
             pb.StopTicks = -ticks;
+            pb.FixedStopPrice = null;
             return $"Stop adjunto a {-ticks} ticks (se envía cuando se llene la orden)";
         }
 
         if (ticks <= 0) return "El objetivo va del lado de la ganancia de la orden.";
+        pb.FixedTargetPrice = null;
         if (pb.Targets.Count == 0) pb.Targets.Add(new BracketTarget { Ticks = ticks, Percent = 100 });
         else
         {
@@ -520,22 +664,29 @@ public sealed class BracketManager : IDisposable
         {
             if (ticks >= 0) return "El stop va del lado de la pérdida de la orden.";
             pb.StopTicks = -ticks;
+            pb.FixedStopPrice = null;
             return $"Stop adjunto a {-ticks} ticks";
         }
 
         if (index >= pb.Targets.Count) return "";
         if (ticks <= 0) return "El objetivo va del lado de la ganancia de la orden.";
+        pb.FixedTargetPrice = null;
         pb.Targets[index].Ticks = ticks;
         return $"Objetivo adjunto a {ticks} ticks";
     });
 
     public void RemovePending(PendingBracket pb, int index) => Run(() =>
     {
-        if (index < 0) pb.StopTicks = null;
+        if (index < 0)
+        {
+            pb.StopTicks = null;
+            pb.FixedStopPrice = null;
+        }
         else if (index < pb.Targets.Count)
         {
             var removed = pb.Targets[index];
             pb.Targets.RemoveAt(index);
+            pb.FixedTargetPrice = null;
             if (pb.Targets.Count > 0) pb.Targets.OrderByDescending(t => t.Percent).First().Percent += removed.Percent;
         }
 
@@ -609,10 +760,16 @@ public sealed class BracketManager : IDisposable
             _targetHits = 0;
             // entrada llena (o llenándose de a partes) con stop/objetivos adjuntos
             var source = filledEntry ?? _pending.FirstOrDefault(p => p.Side == Math.Sign(v) && Live(p.Entry) is { Status: OrderStatus.PartlyFilled });
-            if (source != null && Math.Sign(v) == source.Side && (source.StopTicks != null || source.Targets.Count > 0))
-                Message?.Invoke(PlaceBrackets(source.Side, _entryPrice, source.StopTicks, source.Targets));
+            if (source != null && Math.Sign(v) == source.Side && (source.StopTicks != null || source.Targets.Count > 0 || source.FixedStopPrice != null || source.FixedTargetPrice != null))
+            {
+                var placedMsg = PlaceBrackets(source.Side, _entryPrice, source.StopTicks, source.Targets, source.FixedStopPrice, source.FixedTargetPrice);
+                Message?.Invoke(placedMsg);
+            }
             else if (Template.Enabled)
-                Message?.Invoke(PlaceBrackets(Math.Sign(v), _entryPrice, Template.StopTicks, Template.Targets));
+            {
+                var placedMsg = PlaceBrackets(Math.Sign(v), _entryPrice, Template.StopTicks, Template.Targets);
+                Message?.Invoke(placedMsg);
+            }
         }
         else if (v != 0 && Math.Abs(v) < Math.Abs(before))
         {
@@ -635,9 +792,16 @@ public sealed class BracketManager : IDisposable
             // se agrandó la posición: el stop y los objetivos cubren todo lo abierto
             _entryPrice = Account.Position.AveragePrice;
             bool none = LiveOf(_stops).Count == 0 && LiveOf(_targets).Count == 0;
-            if (none && filledEntry != null && Math.Sign(v) == filledEntry.Side && (filledEntry.StopTicks != null || filledEntry.Targets.Count > 0))
+            if (none && filledEntry != null && Math.Sign(v) == filledEntry.Side && (filledEntry.StopTicks != null || filledEntry.Targets.Count > 0 || filledEntry.FixedStopPrice != null || filledEntry.FixedTargetPrice != null))
             {
-                Message?.Invoke(PlaceBrackets(filledEntry.Side, _entryPrice, filledEntry.StopTicks, filledEntry.Targets));
+                var placedMsg = PlaceBrackets(filledEntry.Side, _entryPrice, filledEntry.StopTicks, filledEntry.Targets, filledEntry.FixedStopPrice, filledEntry.FixedTargetPrice);
+                Message?.Invoke(placedMsg);
+            }
+            else if (!none && filledEntry != null && Math.Sign(v) == filledEntry.Side && (filledEntry.FixedStopPrice != null || filledEntry.FixedTargetPrice != null))
+            {
+                CancelManaged();
+                var placedMsg = PlaceBrackets(filledEntry.Side, _entryPrice, filledEntry.StopTicks, filledEntry.Targets, filledEntry.FixedStopPrice, filledEntry.FixedTargetPrice);
+                Message?.Invoke(placedMsg);
             }
             else
             {

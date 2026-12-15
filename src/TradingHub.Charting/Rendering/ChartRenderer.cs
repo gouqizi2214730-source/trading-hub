@@ -35,6 +35,28 @@ public sealed class ChartRenderState
     /// <summary>Zonas que empiezan un arrastre de stop/objetivo (las arma el dibujo de cada cuadro).</summary>
     public List<BracketHandle> Handles { get; } = new();
 
+    /// <summary>Botones rápidos sobre etiquetas de órdenes/posición (× cancelar/cerrar, BE, ⇄ revertir).</summary>
+    public List<TradingActionHit> TradingActions { get; } = new();
+
+    /// <summary>Rectángulos completos de las etiquetas de órdenes activas (arrastrar o doble clic para editar).</summary>
+    public List<OrderPillHit> OrderPills { get; } = new();
+
+    /// <summary>Botón «+» junto al eje de precios para orden rápida en el nivel del cursor.</summary>
+    public SKRect? QuickOrderPlusButton { get; set; }
+    public decimal QuickOrderPlusPrice { get; set; }
+
+    /// <summary>Modo de orden directa desde el gráfico (clic directo, largo/corto por riesgo).</summary>
+    public ChartOrderMode OrderMode { get; set; }
+
+    /// <summary>Teclas modificadoras actuales (para previsualizar orden con Alt / Shift+Alt).</summary>
+    public InputModifiers CurrentModifiers { get; set; }
+
+    /// <summary>Cantidad actual del gráfico (mostrada en la vista previa de orden directa).</summary>
+    public decimal DirectOrderQty { get; set; }
+
+    /// <summary>Presupuesto de riesgo activo en moneda si el gráfico está en modo «por riesgo».</summary>
+    public decimal? DirectOrderRiskAmount { get; set; }
+
     /// <summary>Botón para volver a lo último (abajo a la derecha) si el gráfico está corrido hacia atrás.</summary>
     public SKRect? GoLatestButton { get; set; }
 
@@ -88,6 +110,31 @@ public sealed record BracketDrag(Order? Entry, BracketRole Role, PendingBracket?
 
 /// <summary>Zona del gráfico que inicia un arrastre (botones SL/TP o la línea de la posición).</summary>
 public sealed record BracketHandle(SKRect Rect, BracketDrag Drag, bool IsButton);
+
+/// <summary>Modo activo de colocación directa de órdenes sobre el gráfico.</summary>
+public enum ChartOrderMode
+{
+    Off,
+    DirectOrder,
+    RiskLong,
+    RiskShort,
+}
+
+/// <summary>Acción rápida ejecutada desde los botones integrados en las etiquetas de trading del gráfico.</summary>
+public enum ChartPillAction
+{
+    CancelOrder,
+    RemovePendingBracket,
+    ClosePosition,
+    ReversePosition,
+    BreakevenPosition,
+}
+
+/// <summary>Botón clicable sobre una etiqueta de orden, bracket o posición en el gráfico.</summary>
+public sealed record TradingActionHit(SKRect Rect, ChartPillAction Action, Order? Order = null, PendingBracket? Pending = null, int PendingIndex = -1);
+
+/// <summary>Etiqueta de una orden activa sobre el gráfico (para hit-test de arrastre y doble clic).</summary>
+public sealed record OrderPillHit(SKRect Rect, Order Order);
 
 /// <summary>Dibuja un gráfico completo sobre un SKCanvas (sin depender de la UI).</summary>
 public sealed partial class ChartRenderer : IDisposable
@@ -185,6 +232,7 @@ public sealed partial class ChartRenderer : IDisposable
         state.Legend.Clear();
         state.GoLatestButton = null;
         state.FocusTradeClose = null;
+        state.QuickOrderPlusButton = null;
         var t = model.Theme;
         model.LastLayout = layout;
         model.ChartInfo.Region = new Rectangle(0, 0, (int)width, (int)height);
@@ -1227,6 +1275,8 @@ public sealed partial class ChartRenderer : IDisposable
     private void DrawTrading(SKCanvas canvas, ChartModel model, ChartLayout layout, ChartRenderState state)
     {
         state.Handles.Clear();
+        state.TradingActions.Clear();
+        state.OrderPills.Clear();
         var acc = model.Account;
         if (acc == null) return;
         var t = model.Theme;
@@ -1235,58 +1285,102 @@ public sealed partial class ChartRenderer : IDisposable
         var br = model.Brackets;
         var font = RenderContext.GetFont(t.FontFamily, 10.5f, true, false);
         var inv = CultureInfo.InvariantCulture;
+        float mx = state.MouseX ?? -1, my = state.MouseY ?? -1;
         canvas.Save();
         canvas.ClipRect(new SKRect(main.Rect.Left, main.Rect.Top, layout.Bounds.Right, main.Rect.Bottom));
 
         string Qty(decimal q) => q.ToString("0.####", inv);
         string Money(decimal v) => v.ToString("+0.00;-0.00;0.00", inv);
+        string DeltaTicks(decimal from, decimal to)
+        {
+            if (inst.TickSize <= 0 || from == to) return "";
+            int dt = (int)Math.Round((to - from) / inst.TickSize);
+            return dt == 0 ? "" : $" ({dt:+0;-0}t)";
+        }
 
-        // dibuja una línea con su etiqueta; devuelve el rectángulo de la etiqueta
-        SKRect? Line(decimal price, SKColor color, string label, bool dashed, bool ghost)
+        // dibuja una línea con su etiqueta y (si corresponde) botón × integrado; devuelve el rectángulo de la etiqueta
+        SKRect? Line(decimal price, SKColor color, string label, bool dashed, bool ghost, TradingActionHit? closeAction = null)
         {
             float y = MathF.Floor(main.Y(price)) + 0.5f;
             if (y < main.Rect.Top || y > main.Rect.Bottom) return null;
-            var c = ghost ? color.WithAlpha(150) : color;
+            var c = ghost ? color.WithAlpha(115) : color;
             _stroke.Color = c;
-            _stroke.StrokeWidth = 1;
+            _stroke.StrokeWidth = ghost ? 1f : 1.2f;
             _stroke.PathEffect = dashed ? Dash6x4 : null;
             canvas.DrawLine(main.Rect.Left, y, main.Rect.Right, y, _stroke);
             _stroke.PathEffect = null;
+            _stroke.StrokeWidth = 1f;
 
-            float w = RenderContext.MeasureWidth(font, label) + 12;
             float h = font.Spacing + 4;
-            var r = new SKRect(main.Rect.Right - w - 8, y - h / 2, main.Rect.Right - 8, y + h / 2);
-            _fill.Color = c;
-            canvas.DrawRoundRect(r, 3, 3, _fill);
+            float closeW = closeAction != null && !ghost ? h : 0;
+            float w = RenderContext.MeasureWidth(font, label) + 12;
+            float rightEdge = main.Rect.Right - 8;
+            var r = new SKRect(rightEdge - closeW - w, y - h / 2, rightEdge - closeW, y + h / 2);
+
+            if (closeW > 0)
+            {
+                var full = new SKRect(r.Left, r.Top, rightEdge, r.Bottom);
+                var closeRect = new SKRect(r.Right, r.Top, rightEdge, r.Bottom);
+                bool hoverClose = closeRect.Contains(mx, my);
+                _fill.Color = c;
+                canvas.DrawRoundRect(full, 3, 3, _fill);
+                _fill.Color = hoverClose ? new SKColor(220, 48, 56, 255) : new SKColor(12, 16, 26, 210);
+                canvas.DrawRoundRect(closeRect, 3, 3, _fill);
+                _stroke.Color = c;
+                canvas.DrawLine(r.Right, r.Top + 2, r.Right, r.Bottom - 2, _stroke);
+                // cruz ×
+                float cx = closeRect.MidX, cy = closeRect.MidY;
+                _stroke.Color = hoverClose ? SKColors.White : new SKColor(230, 235, 245);
+                _stroke.StrokeWidth = 1.4f;
+                canvas.DrawLine(cx - 3.2f, cy - 3.2f, cx + 3.2f, cy + 3.2f, _stroke);
+                canvas.DrawLine(cx - 3.2f, cy + 3.2f, cx + 3.2f, cy - 3.2f, _stroke);
+                _stroke.StrokeWidth = 1f;
+                state.TradingActions.Add(closeAction! with { Rect = closeRect });
+            }
+            else
+            {
+                _fill.Color = c;
+                canvas.DrawRoundRect(r, 3, 3, _fill);
+            }
+
             _text.Color = SKColors.Black;
             canvas.DrawUiText(label, r.Left + 6, y - font.Metrics.Ascent / 2 - font.Metrics.Descent / 2, font, _text);
             DrawAxisTag(canvas, layout, y, inst.FormatPrice(price), c, SKColors.Black, font);
             return r;
         }
 
+        // botón compacto junto a una etiqueta (SL/TP arrastrables o BE/⇄ clicables)
+        float PillButton(float rightX, float top, float bottom, string text, SKColor color, out SKRect rect)
+        {
+            float w = RenderContext.MeasureWidth(font, text) + 10;
+            rect = new SKRect(rightX - w, top, rightX, bottom);
+            bool hover = rect.Contains(mx, my);
+            _fill.Color = hover ? color.WithAlpha(45) : new SKColor(12, 16, 26, 235);
+            canvas.DrawRoundRect(rect, 3, 3, _fill);
+            _stroke.Color = color;
+            canvas.DrawRoundRect(rect, 3, 3, _stroke);
+            _text.Color = hover ? SKColors.White : color;
+            canvas.DrawUiText(text, rect.Left + 5, rect.MidY - font.Metrics.Ascent / 2 - font.Metrics.Descent / 2, font, _text);
+            return rect.Left - 4;
+        }
+
         // botones "SL" y "TP" a la izquierda de una etiqueta: se arrastran para poner stop u objetivo
-        void Buttons(SKRect label, Order? entry)
+        float Buttons(SKRect label, Order? entry)
         {
             float x = label.Left - 4;
             foreach (var (role, text, color) in new[] { (BracketRole.Target, "TP", TargetColor), (BracketRole.StopLoss, "SL", StopColor) })
             {
-                float w = RenderContext.MeasureWidth(font, text) + 10;
-                var r = new SKRect(x - w, label.Top, x, label.Bottom);
-                _fill.Color = new SKColor(12, 16, 26, 235);
-                canvas.DrawRoundRect(r, 3, 3, _fill);
-                _stroke.Color = color;
-                canvas.DrawRoundRect(r, 3, 3, _stroke);
-                _text.Color = color;
-                canvas.DrawUiText(text, r.Left + 5, r.MidY - font.Metrics.Ascent / 2 - font.Metrics.Descent / 2, font, _text);
+                x = PillButton(x, label.Top, label.Bottom, text, color, out var r);
                 state.Handles.Add(new BracketHandle(r, new BracketDrag(entry, role), true));
-                x = r.Left - 4;
             }
+
+            return x;
         }
 
         void Band(decimal price, BracketDrag drag)
         {
             float y = main.Y(price);
-            state.Handles.Add(new BracketHandle(new SKRect(main.Rect.Left, y - 4, main.Rect.Right, y + 4), drag, false));
+            state.Handles.Add(new BracketHandle(new SKRect(main.Rect.Left, y - 5, main.Rect.Right, y + 5), drag, false));
         }
 
         // cross trading: la posición y las órdenes son de otro instrumento (mirás ES, ejecutás MES) y se aclara cuál
@@ -1296,8 +1390,16 @@ public sealed partial class ChartRenderer : IDisposable
         if (hasPosition)
         {
             var label = Line(pos!.AveragePrice, pos.Volume > 0 ? t.PositionLong : t.PositionShort,
-                $"{other}{(pos.Volume > 0 ? "LARGO" : "CORTO")} {Qty(Math.Abs(pos.Volume))} · {Money(pos.UnrealizedPnL)}", false, false);
-            if (label is { } lr && br != null) Buttons(lr, null);
+                $"{other}{(pos.Volume > 0 ? "LARGO" : "CORTO")} {Qty(Math.Abs(pos.Volume))} · {Money(pos.UnrealizedPnL)}",
+                false, false, new TradingActionHit(SKRect.Empty, ChartPillAction.ClosePosition));
+            if (label is { } lr && br != null)
+            {
+                float x = Buttons(lr, null);
+                x = PillButton(x, lr.Top, lr.Bottom, "BE", new SKColor(242, 181, 58), out var beRect);
+                state.TradingActions.Add(new TradingActionHit(beRect, ChartPillAction.BreakevenPosition));
+                PillButton(x, lr.Top, lr.Bottom, "⇄", new SKColor(150, 175, 220), out var revRect);
+                state.TradingActions.Add(new TradingActionHit(revRect, ChartPillAction.ReversePosition));
+            }
             if (br != null) Band(pos.AveragePrice, new BracketDrag(null, BracketRole.None));
         }
 
@@ -1307,28 +1409,54 @@ public sealed partial class ChartRenderer : IDisposable
             decimal price = o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price;
             var role = br?.RoleOf(o) ?? BracketRole.None;
             SKColor color;
-            string label;
-            if (role == BracketRole.StopLoss)
+            string BuildOrderLabel(decimal px, bool showDelta)
             {
-                color = StopColor;
-                label = $"SL {Qty(o.Unfilled)} · {Money(br!.PnLAt(dragging && state.DragPrice > 0 ? state.DragPrice : price, o.Unfilled))}";
-            }
-            else if (role == BracketRole.Target)
-            {
-                color = TargetColor;
-                int n = br!.TargetNumber(o);
-                label = $"TP{(n > 0 ? n.ToString(inv) : "")} {Qty(o.Unfilled)} · {Money(br.PnLAt(dragging && state.DragPrice > 0 ? state.DragPrice : price, o.Unfilled))}";
-            }
-            else
-            {
-                color = o.Direction == OrderDirections.Buy ? t.BuyOrder : t.SellOrder;
+                string dt = showDelta ? DeltaTicks(price, px) : "";
+                if (role == BracketRole.StopLoss)
+                {
+                    decimal pnl = br!.PnLAt(px, o.Unfilled);
+                    string rrText = "";
+                    if (showDelta && br.Targets.FirstOrDefault() is { } tpOrder)
+                    {
+                        decimal reward = Math.Abs(br.PnLAt(BracketManager.PriceOf(tpOrder), o.Unfilled));
+                        decimal risk = Math.Abs(pnl);
+                        if (risk > 0 && reward > 0) rrText = $" · 1:{(reward / risk).ToString("0.00", inv)}";
+                    }
+
+                    return $"{other}SL {Qty(o.Unfilled)} · {Money(pnl)}{dt}{rrText}";
+                }
+
+                if (role == BracketRole.Target)
+                {
+                    int n = br!.TargetNumber(o);
+                    decimal pnl = br.PnLAt(px, o.Unfilled);
+                    string rrText = "";
+                    if (showDelta && br.StopLoss is { } slOrder)
+                    {
+                        decimal risk = Math.Abs(br.PnLAt(BracketManager.PriceOf(slOrder), o.Unfilled));
+                        decimal reward = Math.Abs(pnl);
+                        if (risk > 0 && reward > 0) rrText = $" · 1:{(reward / risk).ToString("0.00", inv)}";
+                    }
+
+                    return $"{other}TP{(n > 0 ? n.ToString(inv) : "")} {Qty(o.Unfilled)} · {Money(pnl)}{dt}{rrText}";
+                }
+
                 string kind = o.Type == OrderTypes.Stop ? "STP" : "LMT";
-                label = $"{kind} {(o.Direction == OrderDirections.Buy ? "COMPRA" : "VENTA")} {Qty(o.Unfilled)}";
+                return $"{other}{kind} {(o.Direction == OrderDirections.Buy ? "COMPRA" : "VENTA")} {Qty(o.Unfilled)}{dt}";
             }
 
-            label = other + label;
-            var lr = Line(price, color, label, role == BracketRole.None, dragging);
-            if (dragging && state.DragPrice > 0) Line(state.DragPrice, color, label + " →", false, false);
+            color = role switch
+            {
+                BracketRole.StopLoss => StopColor,
+                BracketRole.Target => TargetColor,
+                _ => o.Direction == OrderDirections.Buy ? t.BuyOrder : t.SellOrder,
+            };
+
+            var lr = Line(price, color, BuildOrderLabel(price, showDelta: false), role == BracketRole.None || dragging, dragging,
+                dragging ? null : new TradingActionHit(SKRect.Empty, ChartPillAction.CancelOrder, Order: o));
+            if (lr is { } pillRect && !dragging) state.OrderPills.Add(new OrderPillHit(pillRect, o));
+            if (dragging && state.DragPrice > 0)
+                Line(state.DragPrice, color, BuildOrderLabel(state.DragPrice, showDelta: true), false, false);
 
             // orden de entrada: botones para adjuntarle stop/objetivo y sus brackets pendientes
             if (role != BracketRole.None || o.ReduceOnly || br == null) continue;
@@ -1339,17 +1467,20 @@ public sealed partial class ChartRenderer : IDisposable
             decimal entry = dragging && state.DragPrice > 0 ? state.DragPrice : pb.EntryPrice;
             if (pb.StopTicks is int st)
             {
-                decimal sp = entry - pb.Side * st * inst.TickSize;
-                Line(sp, StopColor, $"SL al llenar · {st}t · {Money(br.PnLAt(sp, o.Unfilled, entry, pb.Side))}", true, true);
+                decimal sp = !dragging && pb.FixedStopPrice is > 0 ? pb.FixedStopPrice.Value : entry - pb.Side * st * inst.TickSize;
+                Line(sp, StopColor, $"SL al llenar · {st}t · {Money(br.PnLAt(sp, o.Unfilled, entry, pb.Side))}", true, true,
+                    dragging ? null : new TradingActionHit(SKRect.Empty, ChartPillAction.RemovePendingBracket, Pending: pb, PendingIndex: -1));
                 Band(sp, new BracketDrag(o, BracketRole.StopLoss, pb, -1));
             }
 
             for (int i = 0; i < pb.Targets.Count; i++)
             {
                 var tg = pb.Targets[i];
-                decimal tp = entry + pb.Side * tg.Ticks * inst.TickSize;
+                decimal tp = !dragging && pb.Targets.Count == 1 && pb.FixedTargetPrice is > 0 ? pb.FixedTargetPrice.Value : entry + pb.Side * tg.Ticks * inst.TickSize;
                 string pct = pb.Targets.Count > 1 ? $" {tg.Percent.ToString("0.#", inv)}%" : "";
-                Line(tp, TargetColor, $"TP{i + 1}{pct} al llenar · {tg.Ticks}t", true, true);
+                decimal tpQty = o.Unfilled * tg.Percent / 100m;
+                Line(tp, TargetColor, $"TP{i + 1}{pct} al llenar · {tg.Ticks}t · {Money(br.PnLAt(tp, tpQty, entry, pb.Side))}", true, true,
+                    dragging ? null : new TradingActionHit(SKRect.Empty, ChartPillAction.RemovePendingBracket, Pending: pb, PendingIndex: i));
                 Band(tp, new BracketDrag(o, BracketRole.Target, pb, i));
             }
         }
@@ -1363,16 +1494,31 @@ public sealed partial class ChartRenderer : IDisposable
                 decimal last = acc.LastPrice > 0 ? acc.LastPrice : pos!.AveragePrice;
                 var role = d.Role != BracketRole.None ? d.Role : (p > last) == (pos!.Volume > 0) ? BracketRole.Target : BracketRole.StopLoss;
                 bool sl = role == BracketRole.StopLoss;
-                Line(p, sl ? StopColor : TargetColor, $"{(sl ? "SL" : "TP")} · {Money(br.PnLAt(p))}", false, false);
+                int distTicks = inst.TickSize > 0 ? (int)Math.Round(Math.Abs(p - pos!.AveragePrice) / inst.TickSize) : 0;
+                decimal pnl = br.PnLAt(p);
+                string rrText = "";
+                if (sl && br.Targets.FirstOrDefault() is { } tpOrd)
+                {
+                    decimal rew = Math.Abs(br.PnLAt(BracketManager.PriceOf(tpOrd)));
+                    if (Math.Abs(pnl) > 0 && rew > 0) rrText = $" · 1:{(rew / Math.Abs(pnl)).ToString("0.00", inv)}";
+                }
+                else if (!sl && br.StopLoss is { } slOrd)
+                {
+                    decimal rsk = Math.Abs(br.PnLAt(BracketManager.PriceOf(slOrd)));
+                    if (rsk > 0 && Math.Abs(pnl) > 0) rrText = $" · 1:{(Math.Abs(pnl) / rsk).ToString("0.00", inv)}";
+                }
+
+                Line(p, sl ? StopColor : TargetColor, $"{(sl ? "SL" : "TP")} · {distTicks}t · {Money(pnl)}{rrText}", false, false);
             }
             else if (d.Entry != null)
             {
                 var pb = d.Pending ?? br.PendingFor(d.Entry);
                 decimal entry = pb?.EntryPrice ?? (d.Entry.Type == OrderTypes.Stop ? d.Entry.TriggerPrice : d.Entry.Price);
                 int side = d.Entry.Direction == OrderDirections.Buy ? 1 : -1;
-                int ticks = (int)Math.Round((p - entry) / inst.TickSize) * side;
+                int ticks = inst.TickSize > 0 ? (int)Math.Round((p - entry) / inst.TickSize) * side : 0;
                 bool sl = d.Role == BracketRole.StopLoss || (d.Role == BracketRole.None && ticks < 0);
-                Line(p, sl ? StopColor : TargetColor, $"{(sl ? "SL" : "TP")} al llenar · {Math.Abs(ticks)}t", false, false);
+                decimal pnl = br.PnLAt(p, d.Entry.Unfilled, entry, side);
+                Line(p, sl ? StopColor : TargetColor, $"{(sl ? "SL" : "TP")} al llenar · {Math.Abs(ticks)}t · {Money(pnl)}", false, false);
             }
         }
 
@@ -1859,12 +2005,144 @@ public sealed partial class ChartRenderer : IDisposable
 
         var font = RenderContext.GetFont(t.FontFamily, 11, true, false);
         double v = panel.ValueAt(my);
-        string label = panel.IsPrice
-            ? model.Instrument.FormatPrice(model.Settings.Style == ChartStyle.Footprint
+        decimal snappedPrice = panel.IsPrice
+            ? (model.Settings.Style == ChartStyle.Footprint
                 ? FootprintRowPrice(model, layout, (decimal)v)
                 : model.Instrument.RoundPrice((decimal)v))
+            : 0m;
+        string label = panel.IsPrice
+            ? model.Instrument.FormatPrice(snappedPrice)
             : SeriesRenderer.FormatValue(model, panel, (decimal)v);
-        DrawAxisTag(canvas, layout, my, label, t.CrosshairLabelBack, t.CrosshairLabelText, font);
+
+        SKColor axisBg = t.CrosshairLabelBack;
+        SKColor axisFg = t.CrosshairLabelText;
+
+        // orden directa / por riesgo sobre el gráfico (previsualización en vivo + botón «+» junto al eje de precios)
+        if (panel.IsPrice && model.Account != null && state.DragOrder == null && state.BracketDrag == null && snappedPrice > 0)
+        {
+            var main = layout.Main;
+            var inst = model.Instrument;
+            var inv = CultureInfo.InvariantCulture;
+            var smallFont = RenderContext.GetFont(t.FontFamily, 10.5f, true, false);
+            bool directPreview = state.OrderMode != ChartOrderMode.Off || (state.CurrentModifiers & InputModifiers.Alt) != 0;
+
+            if (directPreview)
+            {
+                decimal last = model.Account.LastPrice > 0 ? model.Account.LastPrice : model.Data.LastPrice;
+                bool isRiskLong = state.OrderMode == ChartOrderMode.RiskLong;
+                bool isRiskShort = state.OrderMode == ChartOrderMode.RiskShort;
+                bool stop = (state.CurrentModifiers & InputModifiers.Shift) != 0;
+                OrderDirections dir = isRiskLong ? OrderDirections.Buy
+                    : isRiskShort ? OrderDirections.Sell
+                    : stop ? (snappedPrice >= last ? OrderDirections.Buy : OrderDirections.Sell)
+                    : (snappedPrice <= last ? OrderDirections.Buy : OrderDirections.Sell);
+                var previewCol = dir == OrderDirections.Buy ? t.BuyOrder : t.SellOrder;
+                axisBg = previewCol;
+                axisFg = SKColors.Black;
+
+                float py = MathF.Floor(main.Y(snappedPrice)) + 0.5f;
+                if (py >= main.Rect.Top && py <= main.Rect.Bottom)
+                {
+                    _stroke.Color = previewCol;
+                    _stroke.StrokeWidth = 1.4f;
+                    _stroke.PathEffect = Dash6x4;
+                    canvas.DrawLine(main.Rect.Left, py, main.Rect.Right, py, _stroke);
+                    _stroke.PathEffect = null;
+                    _stroke.StrokeWidth = 1f;
+
+                    string tag;
+                    if (isRiskLong || isRiskShort)
+                    {
+                        string rAmt = state.DirectOrderRiskAmount is > 0 ? $" · Riesgo {state.DirectOrderRiskAmount.Value.ToString("0.##", inv)}" : "";
+                        tag = $"{(isRiskLong ? "Largo por riesgo" : "Corto por riesgo")}{rAmt} · clic";
+                    }
+                    else
+                    {
+                        string kind = stop ? "STP" : "LMT";
+                        string qtyTxt = state.DirectOrderQty > 0 ? $" {state.DirectOrderQty.ToString("0.####", inv)}" : "";
+                        string hint = state.OrderMode == ChartOrderMode.DirectOrder && !stop ? " · Shift=STP" : "";
+                        tag = $"{kind} {(dir == OrderDirections.Buy ? "COMPRA" : "VENTA")}{qtyTxt}{hint}";
+                    }
+
+                    float pw = RenderContext.MeasureWidth(smallFont, tag) + 12;
+                    float ph = smallFont.Spacing + 4;
+                    var pr = new SKRect(main.Rect.Right - pw - 26, py - ph / 2, main.Rect.Right - 26, py + ph / 2);
+                    _fill.Color = previewCol;
+                    canvas.DrawRoundRect(pr, 3, 3, _fill);
+                    _text.Color = SKColors.Black;
+                    canvas.DrawUiText(tag, pr.Left + 6, py - smallFont.Metrics.Ascent / 2 - smallFont.Metrics.Descent / 2, smallFont, _text);
+
+                    // vista previa de SL y TP1 si la plantilla automática está encendida (en modo orden directa)
+                    if (!isRiskLong && !isRiskShort && model.Brackets is { Template.Enabled: true } br)
+                    {
+                        int side = dir == OrderDirections.Buy ? 1 : -1;
+                        if (br.Template.StopTicks > 0)
+                        {
+                            decimal sp = inst.RoundPrice(snappedPrice - side * br.Template.StopTicks * inst.TickSize);
+                            float sy = MathF.Floor(main.Y(sp)) + 0.5f;
+                            if (sy >= main.Rect.Top && sy <= main.Rect.Bottom)
+                            {
+                                _stroke.Color = StopColor.WithAlpha(150);
+                                _stroke.PathEffect = Dash4x4;
+                                canvas.DrawLine(main.Rect.Left, sy, main.Rect.Right, sy, _stroke);
+                                _stroke.PathEffect = null;
+                                decimal slPnl = state.DirectOrderQty > 0 ? br.PnLAt(sp, state.DirectOrderQty, snappedPrice, side) : 0;
+                                string slTxt = state.DirectOrderQty > 0 ? $"SL {br.Template.StopTicks}t · {slPnl.ToString("+0.00;-0.00;0.00", inv)}" : $"SL {br.Template.StopTicks}t";
+                                float sw = RenderContext.MeasureWidth(smallFont, slTxt) + 10;
+                                var sr = new SKRect(main.Rect.Right - sw - 26, sy - ph / 2, main.Rect.Right - 26, sy + ph / 2);
+                                _fill.Color = StopColor.WithAlpha(185);
+                                canvas.DrawRoundRect(sr, 3, 3, _fill);
+                                _text.Color = SKColors.Black;
+                                canvas.DrawUiText(slTxt, sr.Left + 5, sy - smallFont.Metrics.Ascent / 2 - smallFont.Metrics.Descent / 2, smallFont, _text);
+                            }
+                        }
+
+                        if (br.Template.Targets.FirstOrDefault(tg => tg.Ticks > 0) is { } tp1)
+                        {
+                            decimal tp = inst.RoundPrice(snappedPrice + side * tp1.Ticks * inst.TickSize);
+                            float ty = MathF.Floor(main.Y(tp)) + 0.5f;
+                            if (ty >= main.Rect.Top && ty <= main.Rect.Bottom)
+                            {
+                                _stroke.Color = TargetColor.WithAlpha(150);
+                                _stroke.PathEffect = Dash4x4;
+                                canvas.DrawLine(main.Rect.Left, ty, main.Rect.Right, ty, _stroke);
+                                _stroke.PathEffect = null;
+                                decimal tpPnl = state.DirectOrderQty > 0 ? br.PnLAt(tp, state.DirectOrderQty, snappedPrice, side) : 0;
+                                string tpTxt = state.DirectOrderQty > 0 ? $"TP {tp1.Ticks}t · {tpPnl.ToString("+0.00;-0.00;0.00", inv)}" : $"TP {tp1.Ticks}t";
+                                float tw = RenderContext.MeasureWidth(smallFont, tpTxt) + 10;
+                                var tr = new SKRect(main.Rect.Right - tw - 26, ty - ph / 2, main.Rect.Right - 26, ty + ph / 2);
+                                _fill.Color = TargetColor.WithAlpha(185);
+                                canvas.DrawRoundRect(tr, 3, 3, _fill);
+                                _text.Color = SKColors.Black;
+                                canvas.DrawUiText(tpTxt, tr.Left + 5, ty - smallFont.Metrics.Ascent / 2 - smallFont.Metrics.Descent / 2, smallFont, _text);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // botón «+» estilo TradingView en el borde derecho del panel principal (evita superponerse con un botón × existente)
+            var plusRect = new SKRect(layout.PriceAxis.Left - 21, my - 9, layout.PriceAxis.Left - 3, my + 9);
+            bool overlapsAction = state.TradingActions.Any(a => a.Rect.IntersectsWith(plusRect));
+            if (!overlapsAction && plusRect.Top >= main.Rect.Top + 2 && plusRect.Bottom <= main.Rect.Bottom - 2)
+            {
+                bool hoverPlus = plusRect.Contains(mx, my);
+                _fill.Color = hoverPlus ? new SKColor(61, 139, 253, 245) : t.CrosshairLabelBack.WithAlpha(235);
+                canvas.DrawRoundRect(plusRect, 4, 4, _fill);
+                _stroke.Color = hoverPlus ? SKColors.White : t.Crosshair;
+                canvas.DrawRoundRect(plusRect, 4, 4, _stroke);
+                float pcx = plusRect.MidX, pcy = plusRect.MidY;
+                _stroke.Color = hoverPlus ? SKColors.White : t.CrosshairLabelText;
+                _stroke.StrokeWidth = 1.6f;
+                canvas.DrawLine(pcx - 4, pcy, pcx + 4, pcy, _stroke);
+                canvas.DrawLine(pcx, pcy - 4, pcx, pcy + 4, _stroke);
+                _stroke.StrokeWidth = 1f;
+                state.QuickOrderPlusButton = plusRect;
+                state.QuickOrderPlusPrice = snappedPrice;
+            }
+        }
+
+        DrawAxisTag(canvas, layout, my, label, axisBg, axisFg, font);
 
         if (bar >= 0 && bar < model.Series.Count)
         {

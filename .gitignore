@@ -18,3 +18,7 @@ src/TradingHub.Indicators.Technical/Atas/
 
 # datos de la app creados por una corrida local (comprobación de arranque)
 /KVP/
+
+# Python bytecode (tools/mt5-bridge)
+__pycache__/
+*.pyc

@@ -90,6 +90,36 @@ internal sealed class DrawingBar : Border
         row.Children.Add(name);
         row.Children.Add(Sep());
 
+        if (d.IsPosition)
+        {
+            bool isLong = d.Kind == DrawingKind.LongPosition;
+            var orderBtn = new Button
+            {
+                Content = Ui.H(4, Ui.Icon(isLong ? MaterialIconKind.ArrowUpBold : MaterialIconKind.ArrowDownBold, 14),
+                    new TextBlock { Text = "Ejecutar orden", FontSize = 11.5, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center }),
+                Height = 26,
+                MinHeight = 0,
+                Padding = new Thickness(8, 0),
+            };
+            orderBtn.Classes.Add(isLong ? "buy" : "sell");
+            ToolTip.SetTip(orderBtn, "Coloca la orden de entrada (límite o stop) con tamaño calculado por riesgo + SL y TP del dibujo");
+            orderBtn.Click += (_, _) => _ = _host.ExecutePositionDrawingAsync(_chart, d, marketEntry: false);
+            row.Children.Add(orderBtn);
+
+            var mktBtn = new Button
+            {
+                Content = new TextBlock { Text = "MKT", FontSize = 11, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center },
+                Height = 26,
+                MinHeight = 0,
+                Padding = new Thickness(7, 0),
+            };
+            mktBtn.Classes.Add(isLong ? "buy-soft" : "sell-soft");
+            ToolTip.SetTip(mktBtn, "Entra a mercado ahora recalculando la cantidad desde el precio actual hasta el SL del dibujo");
+            mktBtn.Click += (_, _) => _ = _host.ExecutePositionDrawingAsync(_chart, d, marketEntry: true);
+            row.Children.Add(mktBtn);
+            row.Children.Add(Sep());
+        }
+
         // color
         var swatch = new Border { Width = 16, Height = 16, CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Color.FromUInt32(d.ColorArgb)), BorderBrush = Ui.Line, BorderThickness = new Thickness(1) };
         var color = Small(swatch, "Color");

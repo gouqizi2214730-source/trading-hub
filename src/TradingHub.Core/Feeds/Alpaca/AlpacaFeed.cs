@@ -9,6 +9,7 @@ namespace TradingHub.Feeds.Alpaca;
 /// <summary>Conexión de Alpaca: claves de la cuenta (la de práctica alcanza y es gratis en todo el mundo).</summary>
 public sealed class AlpacaSettings
 {
+    public bool Paper { get; set; } = true;
     public string KeyId { get; set; } = "";
     public string Secret { get; set; } = "";
 
@@ -51,7 +52,7 @@ public sealed class AlpacaFeed : IMarketDataFeed, IKlineHistory, IDayDownloader
     public string HistoryNote => "operaciones de todas las bolsas de EE.UU. (SIP) por Alpaca, gratis desde 2016";
 
     private string Data => (_s.DataUrl ?? "https://data.alpaca.markets").TrimEnd('/');
-    private string Trading => (_s.TradingUrl ?? "https://paper-api.alpaca.markets").TrimEnd('/');
+    private string Trading => (!string.IsNullOrWhiteSpace(_s.TradingUrl) ? _s.TradingUrl! : (_s.Paper ? "https://paper-api.alpaca.markets" : "https://api.alpaca.markets")).TrimEnd('/');
     private string Stream => (_s.StreamUrl ?? "wss://stream.data.alpaca.markets/v2/" + (_s.LiveFeed == "sip" ? "sip" : "iex")).TrimEnd('/');
 
     /// <summary>GET con el límite del plan gratis (200 por minuto) y reintento si Alpaca pide esperar.</summary>

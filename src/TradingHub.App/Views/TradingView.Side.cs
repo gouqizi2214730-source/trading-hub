@@ -483,6 +483,108 @@ public sealed partial class TradingView
         chart.Trader?.SyncQuantity();
         if (ReferenceEquals(_dockedTrader?.Chart, chart)) _dockedTrader!.SyncQuantity();
         if (ReferenceEquals(chart, _active)) _activeQty = chart.Quantity;
+        SyncChartDirectOrderInfo(chart);
+    }
+
+    /// <summary>Capital efectivo para el cálculo de riesgo porcentual (manual si se indicó; si no, saldo real/simulado).</summary>
+    internal decimal EffectiveAccountEquity(ChartTab chart)
+    {
+        if (chart.RiskEquityOverride > 0) return chart.RiskEquityOverride;
+        if (chart.AccountId == AccountCenter.SimId)
+        {
+            decimal bal = _svc.AccountCenter.SimSummary().Balance;
+            return bal > 0 ? bal : _svc.Settings.SimStartBalance;
+        }
+
+        var entry = _svc.AccountCenter.Accounts(connectSessions: false).FirstOrDefault(a => a.Id == chart.AccountId);
+        if (entry != null)
+        {
+            var snap = _svc.AccountCenter.Snapshot(entry);
+            if (snap.Balance is > 0) return snap.Balance.Value;
+        }
+
+        if (_svc.CachedBrokerEquity(chart.AccountId) is > 0 and var eq) return eq;
+
+        return _svc.Settings.SimStartBalance;
+    }
+
+    /// <summary>Presupuesto de riesgo actual del gráfico en moneda (monto fijo o % del capital).</summary>
+    internal decimal CurrentRiskBudget(ChartTab chart)
+    {
+        if (chart.RiskMode == RiskSizingMode.FixedAmount) return Math.Max(0m, chart.RiskAmount);
+        decimal eq = EffectiveAccountEquity(chart);
+        return eq > 0 && chart.RiskPercent > 0 ? eq * chart.RiskPercent / 100m : 0m;
+    }
+
+    /// <summary>Calcula la cantidad por riesgo usando la plantilla de SL/TP del instrumento de ejecución.</summary>
+    internal RiskSizingResult ComputeRiskSizingForTemplate(ChartTab chart)
+    {
+        var data = TradeData(chart);
+        if (data == null) return new RiskSizingResult(0m, 0m, 0m, 0m, 0, null, null, 0m, "Sin datos del instrumento.");
+        var tpl = _svc.Settings.BracketTemplateFor(data.Instrument.Key);
+        int? tp1 = tpl.Targets.FirstOrDefault(t => t.Ticks > 0)?.Ticks;
+        decimal riskVal = chart.RiskMode == RiskSizingMode.FixedAmount ? chart.RiskAmount : chart.RiskPercent;
+        return OrderEntryService.CalculateRiskSizingByTicks(
+            data.Instrument, chart.RiskMode, riskVal, EffectiveAccountEquity(chart),
+            tpl.StopTicks, tp1, data.LastPrice);
+    }
+
+    /// <summary>Recalcula y aplica la cantidad del gráfico cuando el modo «por riesgo» está encendido.</summary>
+    internal RiskSizingResult RefreshRiskSizingQuantity(ChartTab chart, bool saveWorkspace = false)
+    {
+        var res = ComputeRiskSizingForTemplate(chart);
+        if (chart.RiskSizingEnabled && res.IsValid && chart.Quantity != res.Quantity)
+        {
+            chart.Quantity = res.Quantity;
+            OnChartQuantityChanged(chart);
+        }
+        else
+        {
+            SyncChartDirectOrderInfo(chart);
+        }
+
+        chart.Trader?.SyncRiskUi();
+        if (ReferenceEquals(_dockedTrader?.Chart, chart)) _dockedTrader!.SyncRiskUi();
+        if (saveWorkspace) Workspace.Save(this);
+        return res;
+    }
+
+    internal void SyncChartDirectOrderInfo(ChartTab chart)
+    {
+        decimal qty = QtyOf(chart);
+        decimal? risk = chart.RiskSizingEnabled ? CurrentRiskBudget(chart) : null;
+        chart.View.Controller?.SetDirectOrderInfo(qty, risk);
+    }
+
+    /// <summary>Activa o desactiva el modo de orden directa / caja de posición por riesgo en un gráfico.</summary>
+    internal void SetChartOrderMode(ChartTab? chart, ChartOrderMode mode)
+    {
+        if (chart?.View.Controller is not { } ctrl) return;
+        if (ctrl.OrderMode == mode) mode = ChartOrderMode.Off;
+        if (mode != ChartOrderMode.Off)
+        {
+            ctrl.ActiveTool = null;
+            ctrl.KeepTool = null;
+            chart.Tools?.Check(null);
+            SyncChartDirectOrderInfo(chart);
+        }
+
+        ctrl.OrderMode = mode;
+        OnChartOrderModeChanged(chart);
+        if (mode == ChartOrderMode.DirectOrder)
+            _status("Modo orden directa: clic en el gráfico para LMT (Shift+clic: STP · Esc: salir)");
+        else if (mode == ChartOrderMode.RiskLong)
+            _status("Largo por riesgo: hacé clic en el gráfico donde querés la entrada (Esc: salir)");
+        else if (mode == ChartOrderMode.RiskShort)
+            _status("Corto por riesgo: hacé clic en el gráfico donde querés la entrada (Esc: salir)");
+        else
+            _status("Modo orden directa desactivado");
+    }
+
+    private void OnChartOrderModeChanged(ChartTab chart)
+    {
+        _toolbar.SyncOrderMode();
+        chart.Window?.Toolbar.SyncOrderMode();
     }
 
     private ITradingAccount? Account => AccountOf(_active);
@@ -512,7 +614,27 @@ public sealed partial class TradingView
     {
         var acc = AccountOf(chart);
         if (acc == null || chart == null) return null;
-        decimal qty = quantity is > 0 ? quantity.Value : QtyOf(chart);
+        decimal qty;
+        if (quantity is > 0)
+        {
+            qty = quantity.Value;
+        }
+        else if (chart.RiskSizingEnabled)
+        {
+            var sizing = RefreshRiskSizingQuantity(chart);
+            if (!sizing.IsValid)
+            {
+                _status(sizing.Error ?? "Configurá el SL para calcular el tamaño por riesgo.");
+                return null;
+            }
+
+            qty = sizing.Quantity;
+        }
+        else
+        {
+            qty = QtyOf(chart);
+        }
+
         if (qty <= 0)
         {
             _status("Poné una cantidad mayor a cero");
@@ -564,6 +686,288 @@ public sealed partial class TradingView
 
         if (msg.Length > 0) _status(msg);
         chart.Model?.Invalidate();
+        _dom.InvalidateVisual();
+    }
+
+    /// <summary>Cancela una orden desde su botón × sobre la etiqueta del gráfico.</summary>
+    private async Task CancelOrderFromChartAsync(ChartTab chart, Order order)
+    {
+        var acc = AccountOf(chart);
+        if (acc == null) return;
+        var br = _svc.BracketsFor(acc);
+        var role = br.RoleOf(order);
+        string desc = role switch
+        {
+            BracketRole.StopLoss => "Cancelar el stop loss",
+            BracketRole.Target => "Cancelar el objetivo",
+            _ => $"Cancelar orden {(order.Direction == OrderDirections.Buy ? "de compra" : "de venta")} @ {acc.Instrument.FormatPrice(BracketManager.PriceOf(order))}",
+        };
+        if (acc.IsReal && !await ConfirmAsync(chart, acc, desc + "?", checkQuantity: false)) return;
+        _status(br.CancelBracket(order));
+        chart.Model?.Invalidate();
+        _dom.InvalidateVisual();
+    }
+
+    /// <summary>Quita un stop/objetivo pendiente adjunto desde su botón × en el gráfico.</summary>
+    private void RemovePendingFromChart(ChartTab chart, PendingBracket pb, int index)
+    {
+        var acc = AccountOf(chart);
+        if (acc == null) return;
+        _svc.BracketsFor(acc).RemovePending(pb, index);
+        _status(index < 0 ? "Stop adjunto quitado" : "Objetivo adjunto quitado");
+        chart.Model?.Invalidate();
+    }
+
+    /// <summary>Ejecuta las acciones rápidas de la etiqueta de posición abierta (× cerrar, BE breakeven, ⇄ revertir).</summary>
+    private async Task HandlePositionActionAsync(ChartTab chart, ChartPillAction action)
+    {
+        switch (action)
+        {
+            case ChartPillAction.ClosePosition:
+                await AccountActionAsync(chart, a => a.Flatten(), "Posición cerrada");
+                break;
+            case ChartPillAction.ReversePosition:
+                await AccountActionAsync(chart, a => a.Reverse(), "Posición revertida");
+                break;
+            case ChartPillAction.BreakevenPosition:
+                await BracketActionAsync(chart, b => b.MoveStopToBreakeven(), "Mover el stop a breakeven");
+                break;
+        }
+    }
+
+    /// <summary>Diálogo para editar precio y cantidad exactos de una orden activa (doble clic o menú contextual).</summary>
+    private async Task EditOrderAsync(ChartTab chart, Order order)
+    {
+        var acc = AccountOf(chart);
+        if (acc == null) return;
+        var owner = chart.Window ?? TopLevel.GetTopLevel(this) as Window;
+        if (owner == null) return;
+        var inst = acc.Instrument;
+        decimal curPrice = BracketManager.PriceOf(order);
+        decimal curQty = order.Unfilled > 0 ? order.Unfilled : order.QuantityToFill;
+        string kind = order.Type == OrderTypes.Stop ? "STP" : "LMT";
+        string side = order.Direction == OrderDirections.Buy ? "COMPRA" : "VENTA";
+        var res = await OrderEditDialog.ShowAsync(
+            owner,
+            "Modificar orden",
+            $"{kind} {side} · {inst.Symbol} ({acc.Name})",
+            curPrice,
+            curQty,
+            inst.TickSize,
+            inst.VolumeStep);
+        if (res is not { } edited) return;
+
+        string desc = $"Modificar orden {side} a {edited.Quantity.ToString("0.########", CultureInfo.InvariantCulture)} @ {inst.FormatPrice(edited.Price)}";
+        if (!await ConfirmAsync(chart, acc, desc, qty: edited.Quantity)) return;
+        _status(_svc.BracketsFor(acc).ModifyOrder(order, edited.Price, edited.Quantity));
+        chart.Model?.Invalidate();
+        _dom.InvalidateVisual();
+    }
+
+    /// <summary>Menú rápido del botón «+» junto al eje de precios (estilo TradingView).</summary>
+    private void ShowQuickOrderMenu(ChartTab tab, decimal price, Point p)
+    {
+        var model = tab.Model;
+        if (model == null) return;
+        var acc = AccountOf(tab);
+        var inst = acc?.Instrument ?? model.Instrument;
+        decimal last = acc is { LastPrice: > 0 } ? acc.LastPrice : model.Data.LastPrice;
+        string ps = inst.FormatPrice(price);
+        decimal qty = QtyOf(tab);
+        string qs = qty.ToString("0.####", CultureInfo.InvariantCulture);
+        DateTime atTime = model.LastLayout is { } layout && model.Series.Count > 0
+            ? ChartDrawing.TimeAt(layout, model.Series, (float)p.X)
+            : (model.Series.Count > 0 ? model.Series[^1].Time : DateTime.UtcNow);
+
+        var items = new List<Control>
+        {
+            new MenuItem { Header = $"Orden rápida @ {ps}", IsEnabled = false, FontWeight = FontWeight.SemiBold },
+        };
+
+        if (price <= last)
+        {
+            items.Add(Item($"Comprar límite {qs} @ {ps}", MaterialIconKind.ArrowUpBold, () => _ = TradeAsync(tab, OrderTypes.Limit, OrderDirections.Buy, price)));
+            items.Add(Item($"Vender stop {qs} @ {ps}", MaterialIconKind.ArrowDownBold, () => _ = TradeAsync(tab, OrderTypes.Stop, OrderDirections.Sell, price)));
+        }
+        else
+        {
+            items.Add(Item($"Vender límite {qs} @ {ps}", MaterialIconKind.ArrowDownBold, () => _ = TradeAsync(tab, OrderTypes.Limit, OrderDirections.Sell, price)));
+            items.Add(Item($"Comprar stop {qs} @ {ps}", MaterialIconKind.ArrowUpBold, () => _ = TradeAsync(tab, OrderTypes.Stop, OrderDirections.Buy, price)));
+        }
+
+        items.Add(new Separator());
+        items.Add(Item($"Largo por riesgo @ {ps}", MaterialIconKind.TrendingUp, () => DropRiskPositionDrawing(tab, ChartOrderMode.RiskLong, price, atTime)));
+        items.Add(Item($"Corto por riesgo @ {ps}", MaterialIconKind.TrendingDown, () => DropRiskPositionDrawing(tab, ChartOrderMode.RiskShort, price, atTime)));
+        items.Add(new Separator());
+        items.Add(Item($"Alerta de precio en {ps}", MaterialIconKind.BellPlusOutline, () =>
+        {
+            model.Drawings.Add(new ChartDrawing { Kind = DrawingKind.HorizontalLine, Alert = true, ColorArgb = 0xFFF2B53A, LineStyle = LineStyleKind.Dashed, Points = { new ChartPoint(DateTime.UtcNow, (double)price) } });
+            DrawingsTouched(tab);
+        }));
+
+        OpenMenu(new ContextMenu { ItemsSource = items }, tab.View);
+    }
+
+    /// <summary>Coloca una caja interactiva de Posición larga/corta preconfigurada con el riesgo del gráfico.</summary>
+    internal void DropRiskPositionDrawing(ChartTab chart, ChartOrderMode mode, decimal entryPrice, DateTime? atTime = null)
+    {
+        var model = chart.Model;
+        if (model == null) return;
+        var layout = model.LastLayout;
+        var inst = TradeData(chart)?.Instrument ?? model.Instrument;
+        if (entryPrice <= 0) entryPrice = inst.RoundPrice(model.Data.LastPrice);
+        if (entryPrice <= 0) return;
+
+        bool isLong = mode != ChartOrderMode.RiskShort;
+        var tpl = _svc.Settings.BracketTemplateFor(inst.Key);
+        double tick = (double)(inst.TickSize > 0 ? inst.TickSize : 0.01m);
+        double riskDist = tpl.StopTicks > 0
+            ? tpl.StopTicks * tick
+            : layout != null ? Math.Max(Math.Abs(layout.Main.Top - layout.Main.Bottom) * 0.06, tick * 6) : tick * 20;
+        if (tick > 0) riskDist = Math.Max(tick, Math.Round(riskDist / tick) * tick);
+        double rewardDist = tpl.Targets.FirstOrDefault(t => t.Ticks > 0) is { } tp1 ? tp1.Ticks * tick : riskDist * 2;
+        if (tick > 0) rewardDist = Math.Max(tick, Math.Round(rewardDist / tick) * tick);
+
+        DateTime start = atTime ?? (model.Series.Count > 0 ? model.Series[^1].Time : DateTime.UtcNow);
+        DateTime end;
+        if (layout != null && model.Series.Count > 0)
+        {
+            float sx = ChartDrawing.XOf(layout, model.Series, start);
+            float span = (float)Math.Min(Math.Max(model.Viewport.BarWidth * 24, 180), layout.Plot.Width * 0.35);
+            end = ChartDrawing.TimeAt(layout, model.Series, sx + span);
+        }
+        else
+        {
+            end = start + TimeSpan.FromTicks(Math.Max(TimeSpan.FromMinutes(15).Ticks, model.Period.ApproxDuration.Ticks * 20));
+        }
+
+        double ep = (double)entryPrice;
+        double target = isLong ? ep + rewardDist : ep - rewardDist;
+        double stop = isLong ? ep - riskDist : ep + riskDist;
+
+        var d = new ChartDrawing
+        {
+            Kind = isLong ? DrawingKind.LongPosition : DrawingKind.ShortPosition,
+            Color = model.Theme.DrawingDefault,
+            Points = { new ChartPoint(start, ep), new ChartPoint(end, target), new ChartPoint(end, stop) },
+        };
+        if (chart.RiskMode == RiskSizingMode.FixedAmount)
+        {
+            d.RiskMode = PositionRiskMode.Amount;
+            d.RiskAmount = chart.RiskAmount > 0 ? chart.RiskAmount : 100m;
+        }
+        else
+        {
+            d.RiskMode = PositionRiskMode.Percent;
+            d.AccountSize = EffectiveAccountEquity(chart);
+            d.RiskPercent = chart.RiskPercent > 0 ? chart.RiskPercent : 1m;
+        }
+
+        model.Settings.HideDrawings = false;
+        foreach (var existing in model.Drawings) existing.Selected = false;
+        d.Selected = true;
+        model.Drawings.Add(d);
+        chart.DrawingBar?.Suppress(null);
+        DrawingsTouched(chart);
+        chart.DrawingBar?.Refresh();
+        _status("Posición por riesgo ubicada: ajustá entrada/SL/TP y tocá «Orden» para ejecutar");
+    }
+
+    /// <summary>Ejecuta una orden con tamaño calculado por riesgo + SL y TP exactos a partir de un dibujo de Posición.</summary>
+    internal async Task ExecutePositionDrawingAsync(ChartTab chart, ChartDrawing d, bool marketEntry)
+    {
+        var acc = AccountOf(chart);
+        var model = chart.Model;
+        if (acc == null || model == null || !d.IsPosition || d.Points.Count < 3) return;
+        var br = _svc.BracketsFor(acc);
+        var inst = acc.Instrument;
+        var inv = CultureInfo.InvariantCulture;
+
+        bool isLong = d.Kind == DrawingKind.LongPosition;
+        var dir = isLong ? OrderDirections.Buy : OrderDirections.Sell;
+        decimal last = acc.LastPrice > 0 ? acc.LastPrice : model.Data.LastPrice;
+        decimal entry = marketEntry ? last : inst.RoundPrice((decimal)d.Points[0].Price);
+        decimal stop = inst.RoundPrice((decimal)d.Points[2].Price);
+        decimal target = inst.RoundPrice((decimal)d.Points[1].Price);
+
+        if (entry <= 0)
+        {
+            _status("Todavía no hay precio actual para ejecutar.");
+            return;
+        }
+
+        if ((isLong && stop >= entry) || (!isLong && stop <= entry))
+        {
+            _status("El stop está del lado equivocado de la entrada.");
+            return;
+        }
+
+        decimal? validTarget = (isLong ? target > entry : target < entry) ? target : null;
+        decimal drawingBudget = d.EffectiveRiskBudget();
+        decimal qty;
+        RiskSizingResult sizing;
+
+        if (drawingBudget > 0)
+        {
+            sizing = OrderEntryService.CalculateRiskSizing(inst, RiskSizingMode.FixedAmount, drawingBudget, 0m, entry, stop, validTarget);
+            if (!sizing.IsValid)
+            {
+                _status(sizing.Error ?? "No se pudo calcular la cantidad por riesgo.");
+                return;
+            }
+
+            qty = sizing.Quantity;
+        }
+        else if (d.Quantity > 0)
+        {
+            qty = OrderEntryService.NormalizeQuantity(inst, d.Quantity);
+            decimal pv = inst.PointValue > 0 ? inst.PointValue : 1m;
+            decimal dist = Math.Abs(entry - stop);
+            decimal actRisk = qty * dist * pv;
+            decimal? rew = validTarget is > 0 ? qty * Math.Abs(validTarget.Value - entry) * pv : null;
+            sizing = new RiskSizingResult(qty, actRisk, actRisk, dist, inst.TickSize > 0 ? (int)Math.Round(dist / inst.TickSize) : 0, rew, rew.HasValue && actRisk > 0 ? rew.Value / actRisk : null, qty * entry * pv, null);
+        }
+        else
+        {
+            decimal riskVal = chart.RiskMode == RiskSizingMode.FixedAmount ? (chart.RiskAmount > 0 ? chart.RiskAmount : 100m) : (chart.RiskPercent > 0 ? chart.RiskPercent : 1m);
+            sizing = OrderEntryService.CalculateRiskSizing(inst, chart.RiskMode, riskVal, EffectiveAccountEquity(chart), entry, stop, validTarget);
+            if (!sizing.IsValid)
+            {
+                _status(sizing.Error ?? "No se pudo calcular la cantidad por riesgo.");
+                return;
+            }
+
+            qty = sizing.Quantity;
+        }
+
+        if (qty <= 0)
+        {
+            _status("La cantidad calculada quedó en cero.");
+            return;
+        }
+
+        OrderTypes type = marketEntry
+            ? OrderTypes.Market
+            : isLong
+                ? (entry <= last || last <= 0 ? OrderTypes.Limit : OrderTypes.Stop)
+                : (entry >= last || last <= 0 ? OrderTypes.Limit : OrderTypes.Stop);
+
+        string sideTxt = Localization.Lang.T(isLong ? "COMPRA" : "VENTA");
+        string typeTxt = Localization.Lang.T(type switch { OrderTypes.Market => "a mercado", OrderTypes.Limit => "límite", _ => "stop" });
+        string rrTxt = sizing.RiskRewardRatio is > 0 ? $" · R:R 1:{sizing.RiskRewardRatio.Value.ToString("0.00", inv)}" : "";
+        string tpTxt = validTarget is > 0 ? $" · TP {inst.FormatPrice(validTarget.Value)}" : "";
+        string desc = $"{sideTxt} {typeTxt} {qty.ToString("0.########", inv)} {inst.Symbol} @ {inst.FormatPrice(entry)} · SL {inst.FormatPrice(stop)}{tpTxt} · Riesgo {sizing.ActualRisk.ToString("0.00", inv)}{rrTxt}";
+        if (!await ConfirmAsync(chart, acc, desc, qty: qty)) return;
+
+        var (order, err) = br.SubmitEntryWithExplicitBrackets(type, dir, qty, entry, stop, validTarget, "Riesgo");
+        if (order == null || order.State == OrderStates.Failed)
+        {
+            _status(string.IsNullOrWhiteSpace(err) ? "La orden fue rechazada." : err);
+            return;
+        }
+
+        _status(desc + " enviada");
+        model.Invalidate();
         _dom.InvalidateVisual();
     }
 
@@ -711,8 +1115,9 @@ public sealed partial class TradingView
         if (br != null && ctrl?.OrderAt(x, y) is { } order)
         {
             var role = br.RoleOf(order);
+            items.Add(Item("Modificar precio y cantidad…", MaterialIconKind.PencilOutline, () => _ = EditOrderAsync(tab, order)));
             items.Add(Item(role switch { BracketRole.StopLoss => "Cancelar el stop loss", BracketRole.Target => "Cancelar el objetivo", _ => "Cancelar la orden" },
-                MaterialIconKind.CloseCircleOutline, () => _status(br.CancelBracket(order))));
+                MaterialIconKind.CloseCircleOutline, () => _ = CancelOrderFromChartAsync(tab, order)));
             if (role == BracketRole.Target)
             {
                 var qty = new MenuItem { Header = "Cantidad del objetivo", Icon = Ui.Icon(MaterialIconKind.ScaleBalance, 16) };
@@ -768,6 +1173,17 @@ public sealed partial class TradingView
         var sel = model.Drawings.FirstOrDefault(d => d.Selected && d.IsVisibleOn(model.Period));
         if (sel != null)
         {
+            if (sel.IsPosition && acc != null)
+            {
+                items.Add(Item("Ejecutar orden por riesgo (Entrada + SL + TP)",
+                    sel.Kind == DrawingKind.LongPosition ? MaterialIconKind.ArrowUpBold : MaterialIconKind.ArrowDownBold,
+                    () => _ = ExecutePositionDrawingAsync(tab, sel, marketEntry: false)));
+                items.Add(Item("Entrar a mercado por riesgo (SL + TP del dibujo)",
+                    MaterialIconKind.FlashOutline,
+                    () => _ = ExecutePositionDrawingAsync(tab, sel, marketEntry: true)));
+                items.Add(new Separator());
+            }
+
             // alertas sobre el dibujo: cruza / toca una línea; entra / sale de un canal o un rectángulo
             var lines = ChartAlertEngine.DrawingLines(model, sel);
             if (lines.Count > 0)
@@ -887,6 +1303,10 @@ public sealed partial class TradingView
                 items.Add(Item($"Vender límite {QtyOf(tab)} @ {ps}", MaterialIconKind.ArrowDownBold, () => _ = TradeAsync(tab, OrderTypes.Limit, OrderDirections.Sell, price)));
                 items.Add(Item($"Comprar stop {QtyOf(tab)} @ {ps}", MaterialIconKind.ArrowUpBold, () => _ = TradeAsync(tab, OrderTypes.Stop, OrderDirections.Buy, price)));
             }
+
+            DateTime atTime = model.Series.Count > 0 ? ChartDrawing.TimeAt(layout, model.Series, x) : DateTime.UtcNow;
+            items.Add(Item($"Largo por riesgo @ {ps}", MaterialIconKind.TrendingUp, () => DropRiskPositionDrawing(tab, ChartOrderMode.RiskLong, price, atTime)));
+            items.Add(Item($"Corto por riesgo @ {ps}", MaterialIconKind.TrendingDown, () => DropRiskPositionDrawing(tab, ChartOrderMode.RiskShort, price, atTime)));
 
             if (snapped != null && layout.Main.Rect.Contains(x, y))
             {

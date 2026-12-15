@@ -54,6 +54,11 @@ internal static partial class Workspace
         public double HistoryHours { get; set; }
         public int LinkGroup { get; set; }
         public decimal Quantity { get; set; }
+        public bool RiskSizingEnabled { get; set; }
+        public int RiskMode { get; set; }
+        public decimal RiskAmount { get; set; } = 100m;
+        public decimal RiskPercent { get; set; } = 1m;
+        public decimal RiskEquityOverride { get; set; }
         public string? CrossSymbol { get; set; }
         public bool TraderVisible { get; set; } = true;
         public List<IndicatorDto> Indicators { get; set; } = new();
@@ -425,6 +430,11 @@ internal static partial class Workspace
             HistoryHours = t.HistoryHours,
             LinkGroup = t.LinkGroup,
             Quantity = t.Quantity,
+            RiskSizingEnabled = t.RiskSizingEnabled,
+            RiskMode = (int)t.RiskMode,
+            RiskAmount = t.RiskAmount,
+            RiskPercent = t.RiskPercent,
+            RiskEquityOverride = t.RiskEquityOverride,
             CrossSymbol = t.CrossSymbol,
             TraderVisible = t.TraderVisible,
             Settings = JObject.FromObject(t.Model.Settings, Serializer),
@@ -530,6 +540,13 @@ internal static partial class Workspace
     {
         tab.LinkGroup = td.LinkGroup;
         tab.Quantity = td.Quantity;
+        tab.RiskSizingEnabled = td.RiskSizingEnabled;
+        tab.RiskMode = Enum.IsDefined(typeof(TradingHub.Trading.RiskSizingMode), td.RiskMode)
+            ? (TradingHub.Trading.RiskSizingMode)td.RiskMode
+            : TradingHub.Trading.RiskSizingMode.FixedAmount;
+        if (td.RiskAmount > 0) tab.RiskAmount = td.RiskAmount;
+        if (td.RiskPercent > 0) tab.RiskPercent = td.RiskPercent;
+        tab.RiskEquityOverride = Math.Max(0, td.RiskEquityOverride);
         tab.TraderVisible = td.TraderVisible;
         tab.Trader?.ApplyVisible();
         tab.Trader?.Rebind();

@@ -46,6 +46,15 @@ public sealed class ChartView : SkiaView
             if (_controller != null) _controller.DrawingsChanged += () => DrawingsChanged?.Invoke();
             if (_controller != null) _controller.OrderDragged += (o, p) => OrderDragged?.Invoke(o, p);
             if (_controller != null) _controller.BracketDropped += (d, p) => BracketDropped?.Invoke(d, p);
+            if (_controller != null) _controller.QuickOrderRequested += (px, x, y) => QuickOrderRequested?.Invoke(px, new Point(x, y));
+            if (_controller != null) _controller.DirectOrderRequested += (t, d, px) => DirectOrderRequested?.Invoke(t, d, px);
+            if (_controller != null) _controller.OrderCancelRequested += o => OrderCancelRequested?.Invoke(o);
+            if (_controller != null) _controller.OrderEditRequested += o => OrderEditRequested?.Invoke(o);
+            if (_controller != null) _controller.PendingBracketRemoveRequested += (pb, i) => PendingBracketRemoveRequested?.Invoke(pb, i);
+            if (_controller != null) _controller.PositionActionRequested += a => PositionActionRequested?.Invoke(a);
+            if (_controller != null) _controller.PositionDrawingOrderRequested += d => PositionDrawingOrderRequested?.Invoke(d);
+            if (_controller != null) _controller.RiskPositionDropRequested += (m, px, tm) => RiskPositionDropRequested?.Invoke(m, px, tm);
+            if (_controller != null) _controller.OrderModeChanged += m => OrderModeChanged?.Invoke(m);
             if (_controller != null) _controller.DrawingDoubleClicked += d => DrawingDoubleClicked?.Invoke(d);
             if (_controller != null) _controller.DrawingDefaults = k => DrawingDefaults?.Invoke(k);
             if (_controller != null)
@@ -142,6 +151,33 @@ public sealed class ChartView : SkiaView
 
     /// <summary>Stop/objetivo soltado (desde la posición o una orden pendiente).</summary>
     public event Action<BracketDrag, decimal>? BracketDropped;
+
+    /// <summary>Clic en el botón «+» junto al eje de precios.</summary>
+    public event Action<decimal, Point>? QuickOrderRequested;
+
+    /// <summary>Orden directa sobre el gráfico (clic directo o Alt+clic).</summary>
+    public event Action<TradingHub.Trading.OrderTypes, TradingHub.Trading.OrderDirections, decimal>? DirectOrderRequested;
+
+    /// <summary>Cancelar una orden desde su botón × en el gráfico.</summary>
+    public event Action<TradingHub.Trading.Order>? OrderCancelRequested;
+
+    /// <summary>Editar precio/cantidad de una orden (doble clic en su etiqueta).</summary>
+    public event Action<TradingHub.Trading.Order>? OrderEditRequested;
+
+    /// <summary>Quitar un stop/objetivo pendiente adjunto desde su botón ×.</summary>
+    public event Action<TradingHub.Trading.PendingBracket, int>? PendingBracketRemoveRequested;
+
+    /// <summary>Acción rápida sobre la posición abierta (× cerrar, BE breakeven, ⇄ revertir).</summary>
+    public event Action<ChartPillAction>? PositionActionRequested;
+
+    /// <summary>Ejecutar una orden desde el botón «Orden» de un dibujo de Posición larga/corta.</summary>
+    public event Action<TradingHub.Charting.Drawings.ChartDrawing>? PositionDrawingOrderRequested;
+
+    /// <summary>Colocar una caja de posición por riesgo en el precio clickeado.</summary>
+    public event Action<ChartOrderMode, decimal, DateTime>? RiskPositionDropRequested;
+
+    /// <summary>Cambió el modo de orden directa del gráfico.</summary>
+    public event Action<ChartOrderMode>? OrderModeChanged;
 
     /// <summary>Pedido de menú contextual (clic derecho) con la posición.</summary>
     public event Action<ChartView, Point>? MenuRequested;
@@ -300,6 +336,10 @@ public sealed class ChartView : SkiaView
     {
         base.OnKeyDown(e);
         if (_controller == null) return;
+        var mods = Mods(e.KeyModifiers);
+        if (e.Key is Key.LeftAlt or Key.RightAlt) mods |= InputModifiers.Alt;
+        if (e.Key is Key.LeftShift or Key.RightShift) mods |= InputModifiers.Shift;
+        _controller.UpdateModifiers(mods);
         // Alt+R: restablecer la vista, como en TradingView
         if (e.Key == Key.R && e.KeyModifiers == KeyModifiers.Alt && _model != null)
         {
@@ -309,11 +349,27 @@ public sealed class ChartView : SkiaView
             return;
         }
 
-        if (_controller.ForwardKey(e) || _controller.KeyDown(e.Key.ToString(), Mods(e.KeyModifiers)))
+        if (_controller.ForwardKey(e) || _controller.KeyDown(e.Key.ToString(), mods))
         {
             e.Handled = true;
             InvalidateVisual();
         }
+        else if (e.Key is Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift)
+        {
+            InvalidateVisual();
+        }
+    }
+
+    protected override void OnKeyUp(KeyEventArgs e)
+    {
+        base.OnKeyUp(e);
+        if (_controller == null) return;
+        var mods = Mods(e.KeyModifiers);
+        if (e.Key is Key.LeftAlt or Key.RightAlt) mods &= ~InputModifiers.Alt;
+        if (e.Key is Key.LeftShift or Key.RightShift) mods &= ~InputModifiers.Shift;
+        _controller.UpdateModifiers(mods);
+        if (e.Key is Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift)
+            InvalidateVisual();
     }
 
     protected override void OnTextInput(TextInputEventArgs e)

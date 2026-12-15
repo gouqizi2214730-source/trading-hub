@@ -58,11 +58,44 @@ public sealed class ChartController
     private List<ChartPoint>? _startPoints;
     private SubPanel? _resizePanel;
     private Order? _dragOrder;
+    private ChartOrderMode _orderMode;
 
     public ChartController(ChartModel model, ChartRenderState state)
     {
         _model = model;
         _state = state;
+    }
+
+    /// <summary>Modo de colocación directa de órdenes en el gráfico (clic directo, largo/corto por riesgo).</summary>
+    public ChartOrderMode OrderMode
+    {
+        get => _orderMode;
+        set
+        {
+            if (_orderMode == value) return;
+            _orderMode = value;
+            _state.OrderMode = value;
+            OrderModeChanged?.Invoke(value);
+            _model.InvalidateOverlay();
+        }
+    }
+
+    /// <summary>Actualiza cantidad y riesgo mostrados en la vista previa de orden directa.</summary>
+    public void SetDirectOrderInfo(decimal quantity, decimal? riskAmount = null)
+    {
+        if (_state.DirectOrderQty == quantity && _state.DirectOrderRiskAmount == riskAmount) return;
+        _state.DirectOrderQty = quantity;
+        _state.DirectOrderRiskAmount = riskAmount;
+        if (_orderMode != ChartOrderMode.Off || (_state.CurrentModifiers & InputModifiers.Alt) != 0)
+            _model.InvalidateOverlay();
+    }
+
+    /// <summary>Actualiza las teclas modificadoras (muestra/oculta la vista previa de orden con Alt al instante).</summary>
+    public void UpdateModifiers(InputModifiers mods)
+    {
+        if (_state.CurrentModifiers == mods) return;
+        _state.CurrentModifiers = mods;
+        _model.InvalidateOverlay();
     }
 
     /// <summary>Herramienta de dibujo activa (null = cursor normal).</summary>
@@ -121,6 +154,55 @@ public sealed class ChartController
     /// <summary>Se soltó un stop/objetivo arrastrado desde la posición o una orden pendiente.</summary>
     public event Action<BracketDrag, decimal>? BracketDropped;
 
+    /// <summary>Clic en el botón «+» junto al eje de precios: abrir menú rápido de orden en ese precio.</summary>
+    public event Action<decimal, float, float>? QuickOrderRequested;
+
+    /// <summary>Clic en el gráfico en modo orden directa o Alt+clic: colocar orden límite/stop.</summary>
+    public event Action<OrderTypes, OrderDirections, decimal>? DirectOrderRequested;
+
+    /// <summary>Clic en la × de una orden activa (entrada, SL o TP) en el gráfico.</summary>
+    public event Action<Order>? OrderCancelRequested;
+
+    /// <summary>Doble clic en la etiqueta de una orden activa en el gráfico (editar precio/cantidad).</summary>
+    public event Action<Order>? OrderEditRequested;
+
+    /// <summary>Clic en la × de un stop/objetivo pendiente adjunto a una orden de entrada.</summary>
+    public event Action<PendingBracket, int>? PendingBracketRemoveRequested;
+
+    /// <summary>Clic en un botón rápido de la posición abierta (× cerrar, BE breakeven, ⇄ revertir).</summary>
+    public event Action<ChartPillAction>? PositionActionRequested;
+
+    /// <summary>Clic en el botón «Orden» dibujado sobre un dibujo de Posición larga/corta.</summary>
+    public event Action<ChartDrawing>? PositionDrawingOrderRequested;
+
+    /// <summary>Clic en modo Largo/Corto por riesgo: colocar caja interactiva de posición en ese precio.</summary>
+    public event Action<ChartOrderMode, decimal, DateTime>? RiskPositionDropRequested;
+
+    /// <summary>Cambió el modo de orden directa del gráfico.</summary>
+    public event Action<ChartOrderMode>? OrderModeChanged;
+
+    /// <summary>Botón rápido de trading bajo el mouse (×, BE, ⇄).</summary>
+    public TradingActionHit? TradingActionAt(float x, float y)
+    {
+        for (int i = _state.TradingActions.Count - 1; i >= 0; i--)
+            if (_state.TradingActions[i].Rect.Contains(x, y)) return _state.TradingActions[i];
+        return null;
+    }
+
+    /// <summary>Dibujo de Posición larga/corta cuyo botón «Orden» está bajo el mouse.</summary>
+    public ChartDrawing? PositionOrderButtonAt(float x, float y)
+    {
+        if (_model.Settings.HideDrawings) return null;
+        for (int i = _model.Drawings.Count - 1; i >= 0; i--)
+        {
+            var d = _model.Drawings[i];
+            if (!d.Selected || !d.IsPosition) continue;
+            if (d.PositionOrderButtonRect(_model.Series) is { } r && r.Contains(x, y)) return d;
+        }
+
+        return null;
+    }
+
     /// <summary>Zona de arrastre de stop/objetivo bajo el mouse (botones primero, después las líneas).</summary>
     public BracketHandle? HandleAt(float x, float y, bool buttonsOnly)
     {
@@ -132,14 +214,17 @@ public sealed class ChartController
         return null;
     }
 
-    /// <summary>Orden propia cuya línea está bajo el mouse (a menos de 5 px).</summary>
+    /// <summary>Orden propia cuya etiqueta o línea (a menos de 6 px) está bajo el mouse.</summary>
     public Order? OrderAt(float x, float y)
     {
+        for (int i = _state.OrderPills.Count - 1; i >= 0; i--)
+            if (_state.OrderPills[i].Rect.Contains(x, y)) return _state.OrderPills[i].Order;
+
         var l = L;
         var acc = _model.Account;
         if (l == null || acc == null || !l.Main.Rect.Contains(x, y)) return null;
         Order? best = null;
-        float bestD = 5;
+        float bestD = 6;
         foreach (var o in acc.ActiveOrders)
         {
             decimal price = o.Type == OrderTypes.Stop ? o.TriggerPrice : o.Price;
@@ -272,6 +357,40 @@ public sealed class ChartController
         // indicadores (por si quieren el clic)
         if (button == PointerButton.Left && ForwardToIndicators(x, y, button, clicks, mods, MouseKind.Down)) return;
 
+        // botón «+» junto al eje de precios (orden rápida en ese nivel)
+        if (button == PointerButton.Left && _state.QuickOrderPlusButton is { } plusBtn && plusBtn.Contains(x, y))
+        {
+            decimal px = _state.QuickOrderPlusPrice > 0 ? _state.QuickOrderPlusPrice : _model.Instrument.RoundPrice((decimal)l.Main.ValueAt(y));
+            QuickOrderRequested?.Invoke(px, x, y);
+            return;
+        }
+
+        // botones rápidos en etiquetas de órdenes/posición (× cancelar/cerrar, BE, ⇄ revertir)
+        if (button == PointerButton.Left && TradingActionAt(x, y) is { } actionHit)
+        {
+            switch (actionHit.Action)
+            {
+                case ChartPillAction.CancelOrder when actionHit.Order != null:
+                    OrderCancelRequested?.Invoke(actionHit.Order);
+                    break;
+                case ChartPillAction.RemovePendingBracket when actionHit.Pending != null:
+                    PendingBracketRemoveRequested?.Invoke(actionHit.Pending, actionHit.PendingIndex);
+                    break;
+                case ChartPillAction.ClosePosition or ChartPillAction.ReversePosition or ChartPillAction.BreakevenPosition:
+                    PositionActionRequested?.Invoke(actionHit.Action);
+                    break;
+            }
+
+            return;
+        }
+
+        // botón directo «Orden» sobre un dibujo de Posición larga/corta seleccionado
+        if (button == PointerButton.Left && PositionOrderButtonAt(x, y) is { } posDrawing)
+        {
+            PositionDrawingOrderRequested?.Invoke(posDrawing);
+            return;
+        }
+
         // botones SL/TP de la posición o de una orden pendiente
         if (button == PointerButton.Left && ActiveTool == null && HandleAt(x, y, buttonsOnly: true) is { } button1)
         {
@@ -279,9 +398,15 @@ public sealed class ChartController
             return;
         }
 
-        // arrastrar una orden propia a otro precio
+        // arrastrar una orden propia a otro precio (o doble clic para editar precio y cantidad)
         if (button == PointerButton.Left && ActiveTool == null && OrderAt(x, y) is { } order)
         {
+            if (clicks >= 2)
+            {
+                OrderEditRequested?.Invoke(order);
+                return;
+            }
+
             _dragOrder = order;
             _state.DragOrder = order;
             _state.DragPrice = order.Type == OrderTypes.Stop ? order.TriggerPrice : order.Price;
@@ -294,6 +419,32 @@ public sealed class ChartController
         if (button == PointerButton.Left && ActiveTool == null && HandleAt(x, y, buttonsOnly: false) is { } band)
         {
             StartBracketDrag(band, y);
+            return;
+        }
+
+        // modo Largo/Corto por riesgo: un clic coloca la caja de posición interactiva con el riesgo del gráfico
+        if (button == PointerButton.Left && ActiveTool == null && _orderMode is ChartOrderMode.RiskLong or ChartOrderMode.RiskShort && l.Main.Rect.Contains(x, y))
+        {
+            var pt = PointAt(x, y, mods);
+            decimal px = _model.Instrument.RoundPrice((decimal)pt.Price);
+            var mode = _orderMode;
+            OrderMode = ChartOrderMode.Off;
+            RiskPositionDropRequested?.Invoke(mode, px, pt.Time);
+            return;
+        }
+
+        // orden directa en el gráfico (modo clic directo o Alt+clic; Shift cambia a Stop)
+        if (button == PointerButton.Left && ActiveTool == null && _model.Account != null &&
+            (_orderMode == ChartOrderMode.DirectOrder || (mods & InputModifiers.Alt) != 0) && l.Main.Rect.Contains(x, y))
+        {
+            decimal px = _model.Instrument.RoundPrice((decimal)l.Main.ValueAt(y));
+            decimal last = _model.Account.LastPrice > 0 ? _model.Account.LastPrice : _model.Data.LastPrice;
+            bool stop = (mods & InputModifiers.Shift) != 0;
+            OrderDirections dir = stop
+                ? (px >= last ? OrderDirections.Buy : OrderDirections.Sell)
+                : (px <= last ? OrderDirections.Buy : OrderDirections.Sell);
+            OrderTypes type = stop ? OrderTypes.Stop : OrderTypes.Limit;
+            DirectOrderRequested?.Invoke(type, dir, px);
             return;
         }
 
@@ -615,6 +766,7 @@ public sealed class ChartController
         var l = L;
         _state.MouseX = x;
         _state.MouseY = y;
+        _state.CurrentModifiers = mods;
         if (l == null) return;
         var vp = _model.Viewport;
 
@@ -1017,6 +1169,8 @@ public sealed class ChartController
     {
         _state.MouseX = null;
         _state.MouseY = null;
+        _state.CurrentModifiers = InputModifiers.None;
+        _state.QuickOrderPlusButton = null;
         var ci = _model.ChartInfo.MouseLocationInfo;
         ci.IsMouseLeave = true;
         _model.InvalidateOverlay();
@@ -1071,6 +1225,12 @@ public sealed class ChartController
                     _state.BracketDrag = null;
                     _drag = DragMode.None;
                     _model.Invalidate();
+                    return true;
+                }
+
+                if (_orderMode != ChartOrderMode.Off)
+                {
+                    OrderMode = ChartOrderMode.Off;
                     return true;
                 }
 
@@ -1195,6 +1355,9 @@ public sealed class ChartController
         var l = L;
         if (l == null) return;
         if (_drag == DragMode.None && ((_state.GoLatestButton is { } gl && gl.Contains(x, y)) || (_state.FocusTradeClose is { } fc && fc.Contains(x, y)) ||
+                                       (_state.QuickOrderPlusButton is { } qb && qb.Contains(x, y)) ||
+                                       TradingActionAt(x, y) != null || PositionOrderButtonAt(x, y) != null ||
+                                       (ActiveTool == null && HandleAt(x, y, buttonsOnly: true) != null) ||
                                        _state.Legend.Any(h => h.Action != LegendAction.Name && h.Rect.Contains(x, y))))
         {
             Cursor = StdCursor.Hand;

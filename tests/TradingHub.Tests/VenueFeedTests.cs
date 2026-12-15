@@ -87,6 +87,35 @@ public class VenueFeedTests
     }
 
     [Fact]
+    public void Gate_y_kraken_leen_libro_y_operaciones()
+    {
+        var gate = new GateFeed();
+        var ig = Inst("BTC_USDT", 0.1m);
+        var sg = new PublicVenueFeed.Session(ig, new PublicVenueFeed.Spec("BTC_USDT", 0.0001m));
+        var tg = gate.Process("""{"event":"update","channel":"futures.trades","result":[{"price":"81000.5","size":-2000,"create_time_ms":1730000000123}]}""", sg);
+        Assert.Single(tg);
+        Assert.Equal(0.2m, tg[0].Volume);
+        Assert.Equal(TradeSide.Sell, tg[0].Side);
+        gate.Process("""{"event":"all","channel":"futures.order_book","result":{"bids":[{"p":"81000","s":1000}],"asks":[{"p":"81001","s":500}]}}""", sg);
+        var snapG = sg.Book.BuildUpdate(DateTime.UtcNow).Snapshot;
+        Assert.Equal(0.1m, snapG.Bids[0].Size);
+        Assert.Equal(0.05m, snapG.Asks[0].Size);
+
+        var kr = new KrakenFeed();
+        var ik = Inst("BTC/USD", 0.1m, quote: "USD");
+        var sk = new PublicVenueFeed.Session(ik, new PublicVenueFeed.Spec("BTC/USD"));
+        var tk = kr.Process("""{"channel":"trade","type":"update","data":[{"price":81002.5,"qty":0.4,"side":"buy","timestamp":"2026-11-05T01:02:03.456Z"}]}""", sk);
+        Assert.Single(tk);
+        Assert.Equal(0.4m, tk[0].Volume);
+        Assert.Equal(TradeSide.Buy, tk[0].Side);
+        kr.Process("""{"channel":"book","type":"snapshot","data":[{"bids":[{"price":81000,"qty":1.2}],"asks":[{"price":81005,"qty":0.8}]}]}""", sk);
+        kr.Process("""{"channel":"book","type":"update","data":[{"bids":[{"price":81000,"qty":0},{"price":80999,"qty":2.5}],"asks":[]}]}""", sk);
+        var snapK = sk.Book.BuildUpdate(DateTime.UtcNow).Snapshot;
+        Assert.Equal(ik.ToTicks(80999m), snapK.Bids[0].PriceTicks);
+        Assert.Equal(2.5m, snapK.Bids[0].Size);
+    }
+
+    [Fact]
     public void El_agregado_empareja_por_moneda_y_prefiere_usdt()
     {
         var okx = new Instrument { Symbol = "BTC-USDT-SWAP", FeedId = "okx", TickSize = 0.1m, BaseAsset = "BTC", QuoteAsset = "USDT" };
@@ -98,7 +127,7 @@ public class VenueFeedTests
         long slot = 0;
         var id = AggregateFeed.TaggedId(DateTime.UtcNow, 11, ref slot);
         Assert.Equal(11, AggregateFeed.SourceOf(id));
-        Assert.Equal(12, CryptoVenues.All.Count);
+        Assert.Equal(14, CryptoVenues.All.Count);
         Assert.True(CryptoVenues.All.Count <= AggregateFeed.SourceSlots);
     }
 }

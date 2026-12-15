@@ -26,6 +26,17 @@ internal sealed class ChartTraderPanel : UserControl
     private readonly Button _cross = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Padding = new Thickness(8, 4) };
     private readonly NumericUpDown _qty = new() { Minimum = 0, Maximum = 1_000_000, FormatString = "0.########", HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly WrapPanel _presets = new() { ItemSpacing = 4, LineSpacing = 4 };
+    private readonly Button _modeQtyBtn = new() { Content = "Cantidad", MinHeight = 24, Padding = new Thickness(6, 2), FontSize = 11, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center };
+    private readonly Button _modeRiskBtn = new() { Content = "Por riesgo", MinHeight = 24, Padding = new Thickness(6, 2), FontSize = 11, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center };
+    private readonly StackPanel _qtyBox = new() { Spacing = 6 };
+    private readonly StackPanel _riskBox = new() { Spacing = 6, IsVisible = false };
+    private readonly Button _riskUnitBtn = new() { Content = "$", MinWidth = 34, MinHeight = 26, Padding = new Thickness(6, 2), FontSize = 12, FontWeight = FontWeight.Bold };
+    private readonly NumericUpDown _riskValue = new() { Minimum = 0, Maximum = 10_000_000, Increment = 25, FormatString = "0.##", HorizontalAlignment = HorizontalAlignment.Stretch, NumberFormat = CultureInfo.InvariantCulture.NumberFormat };
+    private readonly WrapPanel _riskPresets = new() { ItemSpacing = 4, LineSpacing = 4 };
+    private readonly StackPanel _equityRow = new() { Spacing = 4, IsVisible = false };
+    private readonly NumericUpDown _equityBox = new() { Minimum = 0, Maximum = 1_000_000_000, Increment = 500, FormatString = "0.##", HorizontalAlignment = HorizontalAlignment.Stretch, NumberFormat = CultureInfo.InvariantCulture.NumberFormat };
+    private readonly TextBlock _equityHint = new() { Classes = { "faint", "small" }, TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock _riskSummary = new() { FontSize = 11, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _pnl = new() { FontSize = 18, FontWeight = FontWeight.Bold, HorizontalAlignment = HorizontalAlignment.Center };
     private readonly TextBlock _position = new() { Classes = { "muted", "small" }, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
     // alto fijo (un renglón; el texto entero en el tooltip): que cambie con el precio nunca corre los botones de abajo
@@ -122,6 +133,46 @@ internal sealed class ChartTraderPanel : UserControl
             _host.OnChartQuantityChanged(_chart);
         };
 
+        _modeQtyBtn.Click += (_, _) => SetRiskSizingEnabled(false);
+        _modeRiskBtn.Click += (_, _) => SetRiskSizingEnabled(true);
+        ToolTip.SetTip(_modeRiskBtn, "Calcula la cantidad automáticamente según el riesgo máximo y el SL en ticks (以损定仓)");
+        _riskUnitBtn.Click += (_, _) =>
+        {
+            _chart.RiskMode = _chart.RiskMode == RiskSizingMode.FixedAmount ? RiskSizingMode.PercentOfEquity : RiskSizingMode.FixedAmount;
+            _host.RefreshRiskSizingQuantity(_chart, saveWorkspace: true);
+        };
+        ToolTip.SetTip(_riskUnitBtn, "Alternar entre monto fijo ($) y porcentaje del capital (%)");
+        _riskValue.ValueChanged += (_, _) =>
+        {
+            if (_syncing) return;
+            decimal v = Math.Max(0, _riskValue.Value ?? 0);
+            if (_chart.RiskMode == RiskSizingMode.FixedAmount) _chart.RiskAmount = v;
+            else _chart.RiskPercent = Math.Min(100m, v);
+            _host.RefreshRiskSizingQuantity(_chart, saveWorkspace: true);
+        };
+        _equityBox.ValueChanged += (_, _) =>
+        {
+            if (_syncing) return;
+            _chart.RiskEquityOverride = Math.Max(0, _equityBox.Value ?? 0);
+            _host.RefreshRiskSizingQuantity(_chart, saveWorkspace: true);
+        };
+
+        var sizeSwitch = Pairs((_modeQtyBtn, _modeRiskBtn));
+        _qtyBox.Children.Add(_qty);
+        _qtyBox.Children.Add(_presets);
+
+        var riskInputGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,6,*") };
+        riskInputGrid.Children.Add(_riskUnitBtn);
+        Grid.SetColumn(_riskValue, 2);
+        riskInputGrid.Children.Add(_riskValue);
+        _equityRow.Children.Add(Label("Capital (0 = auto)"));
+        _equityRow.Children.Add(_equityBox);
+        _equityRow.Children.Add(_equityHint);
+        _riskBox.Children.Add(riskInputGrid);
+        _riskBox.Children.Add(_riskPresets);
+        _riskBox.Children.Add(_equityRow);
+        _riskBox.Children.Add(_riskSummary);
+
         Button Trade(string text, TextBlock? sub, string cls, string tip, Action onClick)
         {
             var b = new Button { MinHeight = sub != null ? 40 : 30, Padding = new Thickness(2, 3), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center };
@@ -134,7 +185,7 @@ internal sealed class ChartTraderPanel : UserControl
             return b;
         }
 
-        decimal Q() => _chart.Quantity > 0 ? _chart.Quantity : 0;
+        decimal? Q() => _chart.RiskSizingEnabled ? null : (_chart.Quantity > 0 ? _chart.Quantity : 0);
         var grid = Pairs(
             (Trade("Comprar MKT", null, "buy", "Compra a mercado", () => _ = _host.TradeAsync(_chart, OrderTypes.Market, OrderDirections.Buy, 0, Q())),
              Trade("Vender MKT", null, "sell", "Venta a mercado", () => _ = _host.TradeAsync(_chart, OrderTypes.Market, OrderDirections.Sell, 0, Q()))),
@@ -202,6 +253,10 @@ internal sealed class ChartTraderPanel : UserControl
         _bracketBox.Children.Add(Ui.H(6, addTarget, apply));
         _bracketBox.Children.Add(_be);
 
+        var riskChartRow = Pairs(
+            (Trade("Largo por riesgo", null, "buy-soft", "Coloca en el gráfico una caja interactiva de Largo por riesgo (ajustá SL/TP y ejecutá)", () => _host.SetChartOrderMode(_chart, TradingHub.Charting.Rendering.ChartOrderMode.RiskLong)),
+             Trade("Corto por riesgo", null, "sell-soft", "Coloca en el gráfico una caja interactiva de Corto por riesgo (ajustá SL/TP y ejecutá)", () => _host.SetChartOrderMode(_chart, TradingHub.Charting.Rendering.ChartOrderMode.RiskShort))));
+
         var body = new StackPanel { Spacing = 8, Margin = new Thickness(10, 0, 10, 12) };
         if (_docked) body.Children.Add(_chartLabel);
         body.Children.Add(Label("Cuenta"));
@@ -211,9 +266,11 @@ internal sealed class ChartTraderPanel : UserControl
         body.Children.Add(Label("Cross trading"));
         body.Children.Add(_cross);
         body.Children.Add(_target);
-        body.Children.Add(Label("Cantidad"));
-        body.Children.Add(_qty);
-        body.Children.Add(_presets);
+        body.Children.Add(Label("Tamaño de posición"));
+        body.Children.Add(sizeSwitch);
+        body.Children.Add(_qtyBox);
+        body.Children.Add(_riskBox);
+        body.Children.Add(riskChartRow);
         body.Children.Add(grid);
         body.Children.Add(be);
         body.Children.Add(partials);
@@ -266,7 +323,7 @@ internal sealed class ChartTraderPanel : UserControl
             return;
         }
 
-        _ = _host.TradeAsync(_chart, OrderTypes.Limit, dir, price, _chart.Quantity);
+        _ = _host.TradeAsync(_chart, OrderTypes.Limit, dir, price, _chart.RiskSizingEnabled ? null : _chart.Quantity);
     }
 
     private void CancelSide(OrderDirections dir) =>
@@ -284,6 +341,103 @@ internal sealed class ChartTraderPanel : UserControl
         _host.Services.Settings.Save();
         _templateSig = Sig(t);
         if (reload) LoadTemplate(t);
+        if (_chart.RiskSizingEnabled) _host.RefreshRiskSizingQuantity(_chart);
+    }
+
+    private void SetRiskSizingEnabled(bool enabled)
+    {
+        if (_chart.RiskSizingEnabled == enabled) return;
+        _chart.RiskSizingEnabled = enabled;
+        if (enabled && CurrentTemplate() is { } t)
+        {
+            bool changed = false;
+            if (t.StopTicks <= 0)
+            {
+                t.StopTicks = 20;
+                changed = true;
+            }
+
+            if (!t.Enabled)
+            {
+                t.Enabled = true;
+                changed = true;
+            }
+
+            if (changed)
+            {
+                _host.Services.Settings.Save();
+                LoadTemplate(t);
+            }
+        }
+
+        _host.RefreshRiskSizingQuantity(_chart, saveWorkspace: true);
+    }
+
+    private RiskSizingMode? _lastRiskPresetMode;
+
+    public void SyncRiskUi()
+    {
+        bool riskOn = _chart.RiskSizingEnabled;
+        _qtyBox.IsVisible = !riskOn;
+        _riskBox.IsVisible = riskOn;
+        _modeQtyBtn.Classes.Set("primary", !riskOn);
+        _modeRiskBtn.Classes.Set("primary", riskOn);
+
+        bool byAmount = _chart.RiskMode == RiskSizingMode.FixedAmount;
+        _riskUnitBtn.Content = byAmount ? "$" : "%";
+        _equityRow.IsVisible = !byAmount;
+
+        if (_lastRiskPresetMode != _chart.RiskMode)
+        {
+            _lastRiskPresetMode = _chart.RiskMode;
+            _riskPresets.Children.Clear();
+            decimal[] values = byAmount ? new[] { 25m, 50m, 100m, 250m } : new[] { 0.5m, 1m, 2m, 3m };
+            foreach (var v in values)
+            {
+                decimal val = v;
+                var b = new Button
+                {
+                    Content = byAmount ? $"${val:0.##}" : $"{val:0.##}%",
+                    Padding = new Thickness(6, 2),
+                    MinHeight = 22,
+                    FontSize = 11,
+                };
+                b.Click += (_, _) => _riskValue.Value = val;
+                _riskPresets.Children.Add(b);
+            }
+        }
+
+        _syncing = true;
+        _riskValue.Increment = byAmount ? 25m : 0.25m;
+        _riskValue.Maximum = byAmount ? 10_000_000m : 100m;
+        _riskValue.Value = byAmount ? _chart.RiskAmount : _chart.RiskPercent;
+        _equityBox.Value = _chart.RiskEquityOverride;
+        _syncing = false;
+
+        if (!byAmount)
+        {
+            decimal eq = _host.EffectiveAccountEquity(_chart);
+            _equityHint.Text = _chart.RiskEquityOverride > 0
+                ? $"Capital manual: {eq.ToString("0.##", CultureInfo.InvariantCulture)}"
+                : $"Capital cuenta: {eq.ToString("0.##", CultureInfo.InvariantCulture)}";
+        }
+
+        if (riskOn)
+        {
+            var res = _host.ComputeRiskSizingForTemplate(_chart);
+            var inv = CultureInfo.InvariantCulture;
+            if (res.IsValid)
+            {
+                string rr = res.RiskRewardRatio is > 0 ? $" · 1:{res.RiskRewardRatio.Value.ToString("0.00", inv)}" : "";
+                _riskSummary.Text = $"Cant: {res.Quantity.ToString("0.########", inv)} · Riesgo {res.ActualRisk.ToString("0.##", inv)} · SL {res.StopDistanceTicks}t{rr}";
+                _riskSummary.Foreground = Ui.Accent;
+            }
+            else
+            {
+                _riskSummary.Text = res.Error ?? "Configurá el SL para calcular la cantidad.";
+                _riskSummary.Foreground = Ui.Warn;
+            }
+        }
     }
 
     private static string Sig(BracketTemplate t) =>
@@ -482,12 +636,20 @@ internal sealed class ChartTraderPanel : UserControl
             _qty.Value = _chart.Quantity;
             _syncing = false;
             LoadTemplate(_host.Services.Settings.BracketTemplateFor(inst.Key));
+            _host.RefreshRiskSizingQuantity(_chart);
         }
         else if (!_bracketBox.IsKeyboardFocusWithin && Sig(_host.Services.Settings.BracketTemplateFor(inst.Key)) != _templateSig)
         {
             // la cambió el otro panel (el del gráfico o el de la derecha)
             LoadTemplate(_host.Services.Settings.BracketTemplateFor(inst.Key));
+            if (_chart.RiskSizingEnabled) _host.RefreshRiskSizingQuantity(_chart);
         }
+        else if (_chart.RiskSizingEnabled)
+        {
+            _host.RefreshRiskSizingQuantity(_chart);
+        }
+
+        SyncRiskUi();
 
         if (_docked)
         {

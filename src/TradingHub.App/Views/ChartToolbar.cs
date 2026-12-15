@@ -114,6 +114,9 @@ internal sealed class ChartToolbar : UserControl
     // indicadores: el botón con cuántos hay en el gráfico (como OpenMarket) y la estrella de favoritos (como TradingView)
     private readonly TextBlock _indicatorCount = new() { FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
     private readonly Border _indicatorBadge = new() { Padding = new Thickness(6, 0), CornerRadius = new CornerRadius(8), MinWidth = 18, VerticalAlignment = VerticalAlignment.Center };
+    private Button? _directOrderBtn;
+    private Button? _riskLongBtn;
+    private Button? _riskShortBtn;
 
     /// <summary>La rayita entre grupos (visible, como en TradingView; la de Ui ocupa demasiado en la fila).</summary>
     private static Control Sep() => new Border { Width = 1, Height = 22, Margin = new Thickness(2, 0), Background = Ui.Line, VerticalAlignment = VerticalAlignment.Center };
@@ -155,6 +158,19 @@ internal sealed class ChartToolbar : UserControl
         Button? replay = null;
         replay = Ui.IconButton(MaterialIconKind.Rewind, "Replay: practicar con un día al azar o a ciegas", () => _host.ShowReplayMenu(_chart, replay!));
 
+        // trading directo en el gráfico: clic directo (o Alt+clic) y cajas rápidas de largo/corto por riesgo
+        _directOrderBtn = Ui.IconButton(MaterialIconKind.CursorDefaultClickOutline,
+            "Orden directa en el gráfico: clic para colocar límite (Shift+clic: stop). También funciona en cualquier momento manteniendo Alt",
+            () => _host.SetChartOrderMode(_chart, TradingHub.Charting.Rendering.ChartOrderMode.DirectOrder));
+        _riskLongBtn = Ui.IconButton(MaterialIconKind.TrendingUp,
+            "Largo por riesgo (以损定仓): clic en el gráfico para ubicar la entrada, ajustar SL/TP y ejecutar",
+            () => _host.SetChartOrderMode(_chart, TradingHub.Charting.Rendering.ChartOrderMode.RiskLong));
+        _riskLongBtn.Foreground = Ui.Up;
+        _riskShortBtn = Ui.IconButton(MaterialIconKind.TrendingDown,
+            "Corto por riesgo (以损定仓): clic en el gráfico para ubicar la entrada, ajustar SL/TP y ejecutar",
+            () => _host.SetChartOrderMode(_chart, TradingHub.Charting.Rendering.ChartOrderMode.RiskShort));
+        _riskShortBtn.Foreground = Ui.Down;
+
         // botones más justos que los de siempre: la barra entra en una fila (como TradingView y OpenMarket)
         foreach (var b in new Button[] { _styleBox, _stepBox, _historyBox, indicators }) b.Padding = new Thickness(8, 4);
         _layoutBox.Padding = new Thickness(8, 4, 4, 4);
@@ -166,7 +182,8 @@ internal sealed class ChartToolbar : UserControl
                      Group(_link, Picker), Sep(),
                      Group(_periodsHost, _periodMenu, _historyBox), Sep(),
                      Group(_styleBox, _layoutBox, _stepBox), Sep(),
-                     Group(indicators, favorites, alert, replay),
+                     Group(indicators, favorites, alert, replay), Sep(),
+                     Group(_directOrderBtn, _riskLongBtn, _riskShortBtn),
                  })
         {
             c.VerticalAlignment = VerticalAlignment.Center;
@@ -391,6 +408,14 @@ internal sealed class ChartToolbar : UserControl
 
     internal void RefreshLink() => _link.Refresh();
 
+    internal void SyncOrderMode()
+    {
+        var mode = _chart?.View.Controller?.OrderMode ?? TradingHub.Charting.Rendering.ChartOrderMode.Off;
+        _directOrderBtn?.Classes.Set("primary", mode == TradingHub.Charting.Rendering.ChartOrderMode.DirectOrder);
+        _riskLongBtn?.Classes.Set("buy", mode == TradingHub.Charting.Rendering.ChartOrderMode.RiskLong);
+        _riskShortBtn?.Classes.Set("sell", mode == TradingHub.Charting.Rendering.ChartOrderMode.RiskShort);
+    }
+
     public void Sync()
     {
         var c = _chart;
@@ -422,6 +447,7 @@ internal sealed class ChartToolbar : UserControl
         }
         _syncing = false;
         _link.Refresh();
+        SyncOrderMode();
         UpdateIndicatorCount();
         _host.UpdateTitles(c);
     }

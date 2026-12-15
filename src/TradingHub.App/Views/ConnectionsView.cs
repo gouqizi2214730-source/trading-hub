@@ -11,7 +11,10 @@ using TradingHub.App.Services;
 using TradingHub.App.Windows;
 using TradingHub.Feeds.Binance;
 using TradingHub.Feeds.Bybit;
+using TradingHub.Feeds.Exness;
+using TradingHub.Feeds.InteractiveBrokers;
 using TradingHub.Feeds.Rithmic;
+using TradingHub.Feeds.Tradier;
 
 namespace TradingHub.App.Views;
 
@@ -60,7 +63,14 @@ internal sealed class ConnectionsView : UserControl, IPage
     {
         ConnectionKind.Simulator => MaterialIconKind.FlaskOutline,
         ConnectionKind.BinanceFutures or ConnectionKind.BinanceSpot => MaterialIconKind.Bitcoin,
-        ConnectionKind.Bybit => MaterialIconKind.CurrencyUsd,
+        ConnectionKind.Bybit or ConnectionKind.BybitSpot => MaterialIconKind.CurrencyUsd,
+        ConnectionKind.OkxSwap or ConnectionKind.OkxSpot
+            or ConnectionKind.BitgetFutures or ConnectionKind.BitgetSpot
+            or ConnectionKind.GateFutures or ConnectionKind.Coinbase
+            or ConnectionKind.Kraken or ConnectionKind.Hyperliquid
+            or ConnectionKind.Deribit or ConnectionKind.Mexc => MaterialIconKind.SwapHorizontal,
+        ConnectionKind.Exness => MaterialIconKind.CurrencyEur,
+        ConnectionKind.Tradier => MaterialIconKind.TrendingUp,
         ConnectionKind.Rithmic => MaterialIconKind.ChartTimelineVariant,
         ConnectionKind.AmpFutures => MaterialIconKind.ChartBellCurveCumulative,
         ConnectionKind.Tradovate => MaterialIconKind.ChartLineVariant,
@@ -82,27 +92,64 @@ internal sealed class ConnectionsView : UserControl, IPage
         // ---- lista
         var add = new Button { Content = Ui.H(6, Ui.Icon(MaterialIconKind.Plus, 16), new TextBlock { Text = "Nueva conexión" }), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center };
         var menu = new MenuFlyout();
-        foreach (var kind in Enum.GetValues<ConnectionKind>())
+        string? HintOf(ConnectionKind kind) => kind switch
         {
-            // qué da cada una, para elegir sin tener que saberlo
-            string? hint = kind switch
-            {
-                ConnectionKind.Tradovate => "futuros: cuentas para operar y datos",
-                ConnectionKind.CTrader => "CFDs y forex de IC Markets, Pepperstone, FxPro…",
-                ConnectionKind.Oanda => "CFDs de índices, oro y forex (práctica gratis)",
-                ConnectionKind.Alpaca => "acciones y ETFs de EE.UU. (SPY, QQQ) gratis",
-                ConnectionKind.Databento => "historia de futuros de CME desde 2010",
-                ConnectionKind.Longbridge => "acciones de Hong Kong, EE.UU. y China (entrás con tu cuenta)",
-                ConnectionKind.Aggregate => "Binance + Bybit sumados (volumen y delta agregados)",
-                ConnectionKind.OptionsData => "cadena, operaciones e historia de opciones para sus indicadores",
-                ConnectionKind.EtfFlows => "flujo diario de los ETF al contado (BTC, ETH…)",
-                _ => null,
-            };
+            ConnectionKind.Exness => "MT5 local (Windows, gratis) o MetaApi en la nube (MT4/MT5)",
+            ConnectionKind.OkxSwap => "perpetuos USDT: datos públicos, velas y API v5 (demo/real)",
+            ConnectionKind.OkxSpot => "spot: datos públicos, velas y API v5 (demo/real)",
+            ConnectionKind.BitgetFutures => "perpetuos USDT: datos públicos, velas y API v2 (demo/real)",
+            ConnectionKind.BitgetSpot => "spot: datos públicos, velas y API v2 (demo/real)",
+            ConnectionKind.GateFutures => "perpetuos USDT: datos públicos, velas y API v4 (testnet/real)",
+            ConnectionKind.BybitSpot or ConnectionKind.Coinbase or ConnectionKind.Kraken
+                or ConnectionKind.Hyperliquid or ConnectionKind.Deribit or ConnectionKind.Mexc => "datos públicos en vivo y velas (sin cuenta)",
+            ConnectionKind.InteractiveBrokers => "acciones/ETFs por Client Portal API (datos + órdenes) o TWS",
+            ConnectionKind.Alpaca => "acciones y ETFs de EE.UU.: historia SIP, en vivo y trading v2",
+            ConnectionKind.Tradier => "acciones y ETFs de EE.UU.: sandbox gratis y real (Bearer token)",
+            ConnectionKind.Tradovate => "futuros: cuentas para operar y datos",
+            ConnectionKind.CTrader => "CFDs y forex de IC Markets, Pepperstone, FxPro…",
+            ConnectionKind.Oanda => "CFDs de índices, oro y forex: datos y trading v20 (práctica gratis)",
+            ConnectionKind.Databento => "historia de futuros de CME desde 2010",
+            ConnectionKind.Longbridge => "acciones de Hong Kong, EE.UU. y China (entrás con tu cuenta)",
+            ConnectionKind.Aggregate => "varios exchanges sumados (volumen y delta agregados)",
+            ConnectionKind.OptionsData => "cadena, operaciones e historia de opciones para sus indicadores",
+            ConnectionKind.EtfFlows => "flujo diario de los ETF al contado (BTC, ETH…)",
+            _ => null,
+        };
+        MenuItem MakeItem(ConnectionKind kind)
+        {
+            string? hint = HintOf(kind);
             object itemHeader = hint == null ? Ui.EnumName(kind) : Ui.V(1, new TextBlock { Text = Ui.EnumName(kind) }, new TextBlock { Text = hint, Classes = { "faint", "small" } });
             var mi = new MenuItem { Header = itemHeader, Icon = Ui.Icon(IconOf(kind), 16) };
             mi.Click += (_, _) => AddProfile(kind);
-            menu.Items.Add(mi);
+            return mi;
         }
+
+        void AddGroup(string title, MaterialIconKind icon, params ConnectionKind[] kinds)
+        {
+            var g = new MenuItem { Header = title, Icon = Ui.Icon(icon, 16) };
+            foreach (var k in kinds) g.Items.Add(MakeItem(k));
+            menu.Items.Add(g);
+        }
+
+        AddGroup("Forex y CFD", MaterialIconKind.Earth,
+            ConnectionKind.Exness, ConnectionKind.Oanda, ConnectionKind.CTrader);
+        AddGroup("Cripto", MaterialIconKind.Bitcoin,
+            ConnectionKind.BinanceFutures, ConnectionKind.BinanceSpot,
+            ConnectionKind.Bybit, ConnectionKind.BybitSpot,
+            ConnectionKind.OkxSwap, ConnectionKind.OkxSpot,
+            ConnectionKind.BitgetFutures, ConnectionKind.BitgetSpot,
+            ConnectionKind.GateFutures, ConnectionKind.Coinbase,
+            ConnectionKind.Kraken, ConnectionKind.Hyperliquid,
+            ConnectionKind.Deribit, ConnectionKind.Mexc,
+            ConnectionKind.Aggregate);
+        AddGroup("Acciones (EE.UU. / HK / CN)", MaterialIconKind.Finance,
+            ConnectionKind.InteractiveBrokers, ConnectionKind.Alpaca,
+            ConnectionKind.Tradier, ConnectionKind.Longbridge);
+        AddGroup("Futuros (CME)", MaterialIconKind.ChartTimelineVariant,
+            ConnectionKind.Rithmic, ConnectionKind.AmpFutures, ConnectionKind.Tradovate);
+        AddGroup("Datos y simulador", MaterialIconKind.DatabaseArrowDownOutline,
+            ConnectionKind.Simulator, ConnectionKind.Databento,
+            ConnectionKind.OptionsData, ConnectionKind.EtfFlows);
 
         add.Flyout = menu;
         var header = Ui.V(4, Ui.H1("Conexiones"), Ui.Muted("Datos de mercado y cuentas para operar"));
@@ -174,8 +221,21 @@ internal sealed class ConnectionsView : UserControl, IPage
             ConnectionKind.Rithmic or ConnectionKind.AmpFutures => string.IsNullOrWhiteSpace(p.RithmicUser) ? "sin usuario configurado" : $"{p.RithmicUser} · {p.RithmicSystem}",
             ConnectionKind.Tradovate => string.IsNullOrWhiteSpace(p.TradovateUser) ? "sin usuario configurado" : $"{p.TradovateUser} · {(p.Testnet ? "demo" : p.AllowRealOrders ? "REAL" : "real (solo lectura)")}",
             ConnectionKind.CTrader => string.IsNullOrWhiteSpace(p.CTraderClientId) ? "sin aplicación configurada" : $"{(p.Testnet ? "demo" : "real")}{(p.CTraderLogin > 0 ? " · cuenta " + p.CTraderLogin : "")}",
-            ConnectionKind.Oanda => (p.Testnet ? "práctica" : "real") + (string.IsNullOrWhiteSpace(p.OandaAccount) ? "" : " · " + p.OandaAccount),
-            ConnectionKind.Alpaca => string.IsNullOrWhiteSpace(p.ApiKey) ? "sin claves" : $"historia SIP · en vivo {p.AlpacaLiveFeed.ToUpperInvariant()}",
+            ConnectionKind.Oanda => (p.Testnet ? "práctica" : p.AllowRealOrders ? "REAL" : "real (solo lectura)") + (string.IsNullOrWhiteSpace(p.OandaAccount) ? "" : " · " + p.OandaAccount),
+            ConnectionKind.Alpaca => string.IsNullOrWhiteSpace(p.ApiKey) ? "sin claves" : $"{(p.Testnet ? "práctica" : p.AllowRealOrders ? "REAL" : "real (solo lectura)")} · en vivo {p.AlpacaLiveFeed.ToUpperInvariant()}",
+            ConnectionKind.Exness => (p.ExnessMode == ExnessMode.LocalMt5Bridge ? "MT5 local" : $"MetaApi ({p.ExnessMetaApiRegion})") + " · " + (p.Testnet ? "demo" : p.AllowRealOrders ? "REAL" : "real (solo lectura)"),
+            ConnectionKind.OkxSwap or ConnectionKind.OkxSpot or ConnectionKind.BitgetFutures or ConnectionKind.BitgetSpot => string.IsNullOrWhiteSpace(p.ApiKey)
+                ? "datos públicos · sin cuenta"
+                : p.Testnet ? "datos + cuenta demo" : p.AllowRealOrders ? "datos + cuenta REAL" : "datos + cuenta real (solo lectura)",
+            ConnectionKind.GateFutures => string.IsNullOrWhiteSpace(p.ApiKey)
+                ? "datos públicos · sin cuenta"
+                : p.Testnet ? "datos + cuenta testnet" : p.AllowRealOrders ? "datos + cuenta REAL" : "datos + cuenta real (solo lectura)",
+            ConnectionKind.BybitSpot or ConnectionKind.Coinbase or ConnectionKind.Kraken
+                or ConnectionKind.Hyperliquid or ConnectionKind.Deribit or ConnectionKind.Mexc => "datos públicos + velas",
+            ConnectionKind.Tradier => (p.Testnet ? "sandbox" : p.AllowRealOrders ? "REAL" : "real (solo lectura)") + (string.IsNullOrWhiteSpace(p.TradierAccount) ? "" : " · " + p.TradierAccount),
+            ConnectionKind.InteractiveBrokers => p.IbMode == IbMode.ClientPortal
+                ? $"Client Portal · {p.IbHost}:{p.IbPort} · {(p.Testnet ? "paper" : p.AllowRealOrders ? "REAL" : "real (solo lectura)")}"
+                : $"TWS (solo prueba) · {p.IbHost}:{p.IbPort}",
             ConnectionKind.Databento => "historia de futuros de CME (pago por uso)",
             ConnectionKind.Longbridge => string.IsNullOrWhiteSpace(_svc.Connections.GetSecret(p, "token")) ? "sin autorizar (entrá con tu cuenta)" : $"{(p.LongbridgeRegion == "cn" ? "China continental" : "global")} · {p.LongbridgeSymbols.Count} símbolos",
             ConnectionKind.Aggregate => string.Join(" + ", p.AggregateSources.Select(AggregateSourceName)),
@@ -200,9 +260,17 @@ internal sealed class ConnectionsView : UserControl, IPage
         // el primero de cada tipo usa el id de sus datos (así los archivos de ticks quedan con un nombre claro)
         string defaultId = ConnectionProfile.DefaultId(kind);
         if (kind is ConnectionKind.Tradovate or ConnectionKind.CTrader or ConnectionKind.Oanda or ConnectionKind.Alpaca or ConnectionKind.Databento or ConnectionKind.Longbridge or ConnectionKind.Aggregate
-                or ConnectionKind.OptionsData or ConnectionKind.EtfFlows
+                or ConnectionKind.OptionsData or ConnectionKind.EtfFlows or ConnectionKind.Exness or ConnectionKind.InteractiveBrokers
+                or ConnectionKind.OkxSwap or ConnectionKind.OkxSpot or ConnectionKind.BitgetFutures or ConnectionKind.BitgetSpot
+                or ConnectionKind.GateFutures or ConnectionKind.BybitSpot or ConnectionKind.Coinbase or ConnectionKind.Kraken
+                or ConnectionKind.Hyperliquid or ConnectionKind.Deribit or ConnectionKind.Mexc or ConnectionKind.Tradier
             && _svc.Connections.Profiles.All(x => x.Id != defaultId))
             p.Id = defaultId;
+        if (kind == ConnectionKind.InteractiveBrokers)
+        {
+            p.IbMode = IbMode.ClientPortal;
+            p.IbPort = 5000;
+        }
         if (kind == ConnectionKind.Simulator) p.HistoryHours = 6;
         if (kind == ConnectionKind.AmpFutures)
         {
@@ -310,15 +378,42 @@ internal sealed class ConnectionsView : UserControl, IPage
                 dataCard.IsVisible = false;
                 sections.Children.Add(Ui.Card(EtfFlowsSection(p, apply)));
                 break;
+            case ConnectionKind.Exness:
+                dataSection.Children.Add(Note(MaterialIconKind.InformationOutline, "Los CFDs de Exness no tienen cinta centralizada: cada cotización bid/ask genera una actualización de precio medio y el mejor nivel de libro."));
+                sections.Children.Add(Ui.Card(ExnessSection(p, apply, ShowResult)));
+                break;
+            case ConnectionKind.OkxSwap:
+            case ConnectionKind.OkxSpot:
+                dataSection.Children.Add(Note(MaterialIconKind.InformationOutline, "Los datos de mercado y velas históricas de OKX son públicos: no hace falta cuenta para ver gráficos, DOM y cinta."));
+                sections.Children.Add(Ui.Card(PassphraseExchangeSection(p, apply, "OKX (API v5)", "https://www.okx.com/account/my-api", "https://www.okx.com")));
+                break;
+            case ConnectionKind.BitgetFutures:
+            case ConnectionKind.BitgetSpot:
+                dataSection.Children.Add(Note(MaterialIconKind.InformationOutline, "Los datos de mercado y velas históricas de Bitget son públicos: no hace falta cuenta para ver gráficos, DOM y cinta."));
+                sections.Children.Add(Ui.Card(PassphraseExchangeSection(p, apply, "Bitget (API v2)", "https://www.bitget.com/account/newapi", "https://api.bitget.com")));
+                break;
+            case ConnectionKind.GateFutures:
+                dataSection.Children.Add(Note(MaterialIconKind.InformationOutline, "Los datos de mercado y velas históricas de Gate.io son públicos: no hace falta cuenta para ver gráficos, DOM y cinta."));
+                sections.Children.Add(Ui.Card(GateAccountSection(p, apply)));
+                break;
+            case ConnectionKind.BybitSpot:
+            case ConnectionKind.Coinbase:
+            case ConnectionKind.Kraken:
+            case ConnectionKind.Hyperliquid:
+            case ConnectionKind.Deribit:
+            case ConnectionKind.Mexc:
+                dataSection.Children.Add(Note(MaterialIconKind.InformationOutline, "Datos públicos en vivo por WebSocket y velas históricas REST. No necesita cuenta ni API key para ver gráficos, DOM y cinta."));
+                break;
+            case ConnectionKind.Tradier:
+                sections.Children.Add(Ui.Card(TradierSection(p, apply)));
+                break;
         }
 
         // ---- encabezado y acciones
         var test = Ui.Button("Probar conexión", MaterialIconKind.LanConnect, () => { });
         var save = Ui.Button("Guardar", MaterialIconKind.ContentSaveOutline, () => { }, "primary");
         var delete = Ui.Button("Eliminar", MaterialIconKind.DeleteOutline, () => { }, "ghost");
-        delete.IsVisible = _svc.Connections.Profiles.Count(x => x.Kind == p.Kind) > 1 || p.Kind is ConnectionKind.InteractiveBrokers or ConnectionKind.AmpFutures
-            or ConnectionKind.Tradovate or ConnectionKind.CTrader or ConnectionKind.Oanda or ConnectionKind.Alpaca or ConnectionKind.Databento or ConnectionKind.Longbridge or ConnectionKind.Aggregate
-            or ConnectionKind.OptionsData or ConnectionKind.EtfFlows;
+        delete.IsVisible = _svc.Connections.Profiles.Count(x => x.Kind == p.Kind) > 1 || p.Kind is not (ConnectionKind.Simulator or ConnectionKind.BinanceFutures or ConnectionKind.BinanceSpot or ConnectionKind.Bybit or ConnectionKind.Rithmic);
 
         void Save()
         {
@@ -1025,6 +1120,214 @@ internal sealed class ConnectionsView : UserControl, IPage
             Ui.H(16, Link("Abrir open.longbridge.com", "https://open.longbridge.com"), Link("Documentación de la API", "https://open.longbridge.com/docs")));
     }
 
+    /// <summary>Controles reutilizables de seguridad para habilitar órdenes reales en cualquier broker/exchange.</summary>
+    private static Control RealOrderGuards(ConnectionProfile p, ToggleSwitch isDemo, decimal step, string format, List<Action> apply, string warningText)
+    {
+        var allowReal = new CheckBox { Content = "Permitir órdenes REALES desde Trading Hub", IsChecked = p.AllowRealOrders };
+        var confirm = new CheckBox { Content = "Pedir confirmación antes de cada orden real", IsChecked = p.ConfirmOrders };
+        var maxQty = new NumericUpDown { Value = p.MaxOrderQuantity, Minimum = 0, Increment = step, FormatString = format, Watermark = "sin límite" };
+        var warn = Note(MaterialIconKind.AlertOutline, warningText);
+        void Sync()
+        {
+            bool real = isDemo.IsChecked != true;
+            allowReal.IsEnabled = real;
+            confirm.IsEnabled = real && allowReal.IsChecked == true;
+            maxQty.IsEnabled = real && allowReal.IsChecked == true;
+            warn.IsVisible = real;
+        }
+
+        isDemo.IsCheckedChanged += (_, _) => Sync();
+        allowReal.IsCheckedChanged += (_, _) => Sync();
+        Sync();
+        apply.Add(() =>
+        {
+            p.AllowRealOrders = isDemo.IsChecked != true && allowReal.IsChecked == true;
+            p.ConfirmOrders = confirm.IsChecked != false;
+            p.MaxOrderQuantity = maxQty.Value ?? 0;
+        });
+        return Ui.V(12,
+            Ui.Divider(),
+            allowReal,
+            confirm,
+            Ui.Field("Cantidad máxima por orden (0 = sin límite)", maxQty),
+            warn);
+    }
+
+    /// <summary>Exness (MT5 local vía puente oficial Python o MetaApi en la nube para MT4/MT5).</summary>
+    private Control ExnessSection(ConnectionProfile p, List<Action> apply, Action<bool, string, bool> showResult)
+    {
+        var demo = new ToggleSwitch { IsChecked = p.Testnet, OnContent = "Cuenta demo", OffContent = "Cuenta real" };
+        var mode = new ComboBox { MinWidth = 340 };
+        mode.Items.Add(new ComboBoxItem { Content = "Puente local MT5 (Windows, gratis)", Tag = ExnessMode.LocalMt5Bridge });
+        mode.Items.Add(new ComboBoxItem { Content = "MetaApi (nube, MT4 y MT5, multiplataforma)", Tag = ExnessMode.MetaApi });
+        mode.SelectedItem = mode.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (ExnessMode)i.Tag! == p.ExnessMode) ?? mode.Items[0];
+
+        var bridgeUrl = new TextBox { Text = string.IsNullOrWhiteSpace(p.ExnessBridgeUrl) ? ExnessSettings.DefaultBridgeUrl : p.ExnessBridgeUrl, Watermark = ExnessSettings.DefaultBridgeUrl };
+        var login = new TextBox { Text = p.ExnessMt5Login, Watermark = "opcional (usa la sesión abierta en MT5)" };
+        var server = new TextBox { Text = p.ExnessMt5Server, Watermark = "Exness-MT5Trial / Exness-MT5Real…" };
+        var pass = SecretBox(p, null, "contraseña MT5 (opcional si ya estás logueado)");
+
+        var region = new ComboBox { MinWidth = 220 };
+        foreach (var r in ExnessSettings.MetaApiRegions) region.Items.Add(new ComboBoxItem { Content = r, Tag = r });
+        region.SelectedItem = region.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag! == p.ExnessMetaApiRegion) ?? region.Items[0];
+        var accountId = new TextBox { Text = p.ExnessMetaApiAccountId, Watermark = "Account ID (GUID de MetaApi)" };
+        var token = SecretBox(p, "token", "auth-token (MetaApi) o Bearer token opcional (puente local)");
+
+        var startBridge = Ui.Button("Iniciar puente local MT5", MaterialIconKind.Play, () => { }, "primary");
+        var openFolder = Ui.Button("Abrir carpeta del script", MaterialIconKind.FolderOpenOutline, () =>
+        {
+            string? script = ConnectionManager.FindMt5BridgeScript();
+            string? dir = script != null ? Path.GetDirectoryName(script) : null;
+            if (dir != null && Directory.Exists(dir)) Shell.Open(dir);
+            else showResult(false, "No se encontró tools/mt5-bridge/kvp_mt5_bridge.py junto al ejecutable.", false);
+        }, "ghost");
+
+        var localPanel = Ui.V(12,
+            Note(MaterialIconKind.InformationOutline, "Exness no ofrece API REST directa para cuentas retail: en Windows se conecta al terminal oficial de MetaTrader 5 con el puente Python incluido (pip install MetaTrader5). También podés apuntar a un VPS con el mismo script."),
+            Ui.Field("URL del puente local MT5", bridgeUrl),
+            TwoColumns(Ui.Field("Login MT5 (opcional)", login), Ui.Field("Servidor MT5 (opcional)", server)),
+            Ui.Field("Contraseña MT5 (opcional)", pass, "Se pasa solo por variable de entorno (KVP_MT5_PASSWORD) y se guarda en " + Os.SecretStoreShort + "."),
+            Ui.H(10, startBridge, openFolder));
+
+        var cloudPanel = Ui.V(12,
+            Note(MaterialIconKind.InformationOutline, "MetaApi conecta tu cuenta MT4/MT5 de Exness en la nube sin mantener MetaTrader abierto (funciona en Windows, macOS y Linux)."),
+            TwoColumns(Ui.Field("Región MetaApi", region), Ui.Field("Account ID", accountId)),
+            Link("Abrir MetaApi", "https://app.metaapi.cloud/"));
+
+        ExnessMode SelectedMode() => (mode.SelectedItem as ComboBoxItem)?.Tag is ExnessMode m ? m : ExnessMode.LocalMt5Bridge;
+        void SyncMode()
+        {
+            bool local = SelectedMode() == ExnessMode.LocalMt5Bridge;
+            localPanel.IsVisible = local;
+            cloudPanel.IsVisible = !local;
+        }
+
+        mode.SelectionChanged += (_, _) => SyncMode();
+        SyncMode();
+
+        void ApplyFields()
+        {
+            p.Testnet = demo.IsChecked == true;
+            p.ExnessMode = SelectedMode();
+            p.ExnessBridgeUrl = string.IsNullOrWhiteSpace(bridgeUrl.Text) ? ExnessSettings.DefaultBridgeUrl : bridgeUrl.Text.Trim();
+            p.ExnessMt5Login = (login.Text ?? "").Trim();
+            p.ExnessMt5Server = (server.Text ?? "").Trim();
+            p.ExnessMetaApiRegion = (region.SelectedItem as ComboBoxItem)?.Tag as string ?? "new-york";
+            p.ExnessMetaApiAccountId = (accountId.Text ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(pass.Text)) _svc.Connections.SetSecret(p, pass.Text);
+            pass.Text = "";
+            if (!string.IsNullOrWhiteSpace(token.Text)) _svc.Connections.SetSecret(p, "token", token.Text.Trim());
+            token.Text = "";
+        }
+
+        apply.Add(ApplyFields);
+        startBridge.Click += async (_, _) =>
+        {
+            ApplyFields();
+            _svc.Connections.Save();
+            startBridge.IsEnabled = false;
+            showResult(true, "Iniciando puente local MT5…", true);
+            try
+            {
+                var (ok, msg) = await _svc.Connections.StartLocalMt5BridgeAsync(p);
+                showResult(ok, msg, false);
+            }
+            finally
+            {
+                startBridge.IsEnabled = true;
+            }
+        };
+
+        return Ui.V(14,
+            Ui.H2("Exness (MT5 / MT4)"),
+            demo,
+            Ui.Field("Modo de conexión", mode),
+            localPanel,
+            cloudPanel,
+            Ui.Field("Token (MetaApi auth-token / Bearer opcional)", token),
+            RealOrderGuards(p, demo, 0.01m, "0.##", apply, "Con una cuenta real de Exness las órdenes mueven dinero de verdad. Probá primero en demo (Exness-MT5Trial)."));
+    }
+
+    /// <summary>Sección compartida para exchanges con API key + secret + passphrase (OKX y Bitget).</summary>
+    private Control PassphraseExchangeSection(ConnectionProfile p, List<Action> apply, string title, string helpUrl, string defaultServer)
+    {
+        var demo = new ToggleSwitch { IsChecked = p.Testnet, OnContent = "Cuenta demo (dinero de prueba)", OffContent = "Cuenta real" };
+        var key = new TextBox { Text = p.ApiKey, Watermark = "API key" };
+        var secret = SecretBox(p, null, "API secret");
+        var pass = SecretBox(p, "passphrase", "Passphrase");
+        var server = new TextBox { Text = p.VenueServer, Watermark = $"vacío = {defaultServer}" };
+        apply.Add(() =>
+        {
+            p.Testnet = demo.IsChecked == true;
+            p.ApiKey = (key.Text ?? "").Trim();
+            p.VenueServer = (server.Text ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(secret.Text)) _svc.Connections.SetSecret(p, secret.Text.Trim());
+            secret.Text = "";
+            if (!string.IsNullOrWhiteSpace(pass.Text)) _svc.Connections.SetSecret(p, "passphrase", pass.Text.Trim());
+            pass.Text = "";
+        });
+        return Ui.V(14,
+            Ui.H2($"Cuenta {title}"),
+            Note(MaterialIconKind.ShieldKeyOutline, $"Creá una API key solo con permiso de trading (sin retiros). Para operar en demo, creala con la cuenta en modo Demo. Secret y passphrase se guardan en {Os.SecretStore}."),
+            demo,
+            TwoColumns(Ui.Field("API key", key), Ui.Field("API secret", secret)),
+            TwoColumns(Ui.Field("Passphrase", pass), Ui.Field("Servidor REST (opcional)", server)),
+            Link("Crear o administrar API keys", helpUrl),
+            RealOrderGuards(p, demo, 0.001m, "0.#####", apply, "Con una cuenta real las órdenes mueven dinero de verdad. Probá primero en demo."));
+    }
+
+    /// <summary>Gate.io API v4 (futuros USDT: API key + secret HMAC-SHA512).</summary>
+    private Control GateAccountSection(ConnectionProfile p, List<Action> apply)
+    {
+        var testnet = new ToggleSwitch { IsChecked = p.Testnet, OnContent = "Testnet (dinero de prueba)", OffContent = "Cuenta real" };
+        var key = new TextBox { Text = p.ApiKey, Watermark = "API key" };
+        var secret = SecretBox(p, null, "API secret");
+        var server = new TextBox { Text = p.VenueServer, Watermark = "vacío = servidor oficial de Gate.io" };
+        apply.Add(() =>
+        {
+            p.Testnet = testnet.IsChecked == true;
+            p.ApiKey = (key.Text ?? "").Trim();
+            p.VenueServer = (server.Text ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(secret.Text)) _svc.Connections.SetSecret(p, secret.Text.Trim());
+            secret.Text = "";
+        });
+        return Ui.V(14,
+            Ui.H2("Cuenta Gate.io (API v4)"),
+            Note(MaterialIconKind.ShieldKeyOutline, $"Creá una API key v4 solo con permiso de Futures (sin retiros). El secret se guarda en {Os.SecretStore}."),
+            testnet,
+            TwoColumns(Ui.Field("API key", key), Ui.Field("API secret", secret)),
+            Ui.Field("Servidor REST (opcional)", server),
+            Link("Crear o administrar API keys", "https://www.gate.io/myaccount/api_key_manage"),
+            RealOrderGuards(p, testnet, 0.001m, "0.#####", apply, "Con una cuenta real de Gate.io las órdenes mueven dinero de verdad. Probá primero en testnet."));
+    }
+
+    /// <summary>Tradier: acciones y ETFs de EE.UU. (Sandbox gratis o cuenta real con Bearer token).</summary>
+    private Control TradierSection(ConnectionProfile p, List<Action> apply)
+    {
+        var sandbox = new ToggleSwitch { IsChecked = p.Testnet, OnContent = "Sandbox (gratis)", OffContent = "Cuenta real" };
+        var token = SecretBox(p, null, "Bearer access token");
+        var account = new TextBox { Text = p.TradierAccount, Watermark = "vacío = la primera del token" };
+        var symbols = new TextBox { Text = string.Join(", ", p.TradierSymbols), Watermark = "AAPL, MSFT, NVDA, SPY, QQQ…" };
+        apply.Add(() =>
+        {
+            p.Testnet = sandbox.IsChecked == true;
+            if (!string.IsNullOrWhiteSpace(token.Text)) _svc.Connections.SetSecret(p, token.Text.Trim());
+            token.Text = "";
+            p.TradierAccount = (account.Text ?? "").Trim();
+            p.TradierSymbols = (symbols.Text ?? "").Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(s => s.ToUpperInvariant()).Distinct().ToList();
+            if (p.TradierSymbols.Count == 0) p.TradierSymbols = new List<string>(TradierSettings.DefaultSymbols);
+        });
+        return Ui.V(14,
+            Ui.H2("Tradier (acciones y ETFs de EE.UU.)"),
+            Note(MaterialIconKind.InformationOutline, "Cotizaciones, velas intradía (timesales) y órdenes de acciones/ETFs de EE.UU. mediante un solo Bearer token. El entorno Sandbox es gratuito."),
+            sandbox,
+            TwoColumns(Ui.Field("Access token", token), Ui.Field("Cuenta (opcional)", account)),
+            Ui.Field("Símbolos para el buscador", symbols),
+            Link("Abrir Tradier Developer", "https://developer.tradier.com/"),
+            RealOrderGuards(p, sandbox, 1m, "0.##", apply, "Con una cuenta real de Tradier las órdenes mueven dinero de verdad. Probá primero en Sandbox."));
+    }
+
     /// <summary>OANDA: token personal y cuenta de práctica (gratis) o real.</summary>
     private Control OandaSection(ConnectionProfile p, List<Action> apply)
     {
@@ -1040,16 +1343,18 @@ internal sealed class ConnectionsView : UserControl, IPage
         });
         return Ui.V(14,
             Ui.H2("OANDA (API v20)"),
-            Note(MaterialIconKind.InformationOutline, "Gratis con una cuenta de práctica: CFDs de índices (NAS100_USD = Nasdaq 100, SPX500_USD = S&P 500, US30_USD, DE30_EUR…), oro, petróleo y forex, con años de historia en velas de 5 segundos."),
+            Note(MaterialIconKind.InformationOutline, "Gratis con una cuenta de práctica: CFDs de índices (NAS100_USD = Nasdaq 100, SPX500_USD = S&P 500, US30_USD, DE30_EUR…), oro, petróleo y forex, con historia en velas y trading vía API v20."),
             practice,
             TwoColumns(Ui.Field("Token", token), Ui.Field("Cuenta", account)),
             Ui.H(16, Link("Crear cuenta de práctica", "https://www.oanda.com/demo-account/"), Link("Generar el token (Manage API Access)", "https://www.oanda.com/demo-account/tpa/personal_token")),
-            Note(MaterialIconKind.ShieldKeyOutline, $"El token se guarda en {Os.SecretStore}. Trading Hub lo usa solo para datos (no manda órdenes a OANDA)."));
+            Note(MaterialIconKind.ShieldKeyOutline, $"El token se guarda en {Os.SecretStore}. Las cuentas de práctica operan directo; las reales requieren la autorización de abajo."),
+            RealOrderGuards(p, practice, 100m, "0.##", apply, "Con una cuenta real de OANDA las órdenes mueven dinero de verdad. Probá primero en práctica."));
     }
 
-    /// <summary>Alpaca: claves de la cuenta de práctica (historia SIP desde 2016 gratis).</summary>
+    /// <summary>Alpaca: claves de la cuenta de práctica o real (historia SIP + Trading API v2).</summary>
     private Control AlpacaSection(ConnectionProfile p, List<Action> apply)
     {
+        var paper = new ToggleSwitch { IsChecked = p.Testnet, OnContent = "Cuenta de práctica / Paper (gratis)", OffContent = "Cuenta real (Live)" };
         var key = new TextBox { Text = p.ApiKey, Watermark = "API key ID" };
         var secret = SecretBox(p, null, "secret key");
         var live = new ComboBox { MinWidth = 260 };
@@ -1058,6 +1363,7 @@ internal sealed class ConnectionsView : UserControl, IPage
         live.SelectedItem = live.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag! == p.AlpacaLiveFeed) ?? live.Items[0];
         apply.Add(() =>
         {
+            p.Testnet = paper.IsChecked == true;
             p.ApiKey = (key.Text ?? "").Trim();
             if (!string.IsNullOrWhiteSpace(secret.Text)) _svc.Connections.SetSecret(p, secret.Text.Trim());
             secret.Text = "";
@@ -1065,11 +1371,13 @@ internal sealed class ConnectionsView : UserControl, IPage
         });
         return Ui.V(14,
             Ui.H2("Alpaca (acciones y ETFs de EE.UU.)"),
-            Note(MaterialIconKind.InformationOutline, "Con la cuenta de práctica (gratis, desde cualquier país) la historia tick a tick de TODAS las bolsas de EE.UU. desde 2016 es gratis (salvo los últimos 15 minutos). SPY = S&P 500, QQQ = Nasdaq 100, IWM = Russell 2000, DIA = Dow: operaciones reales para estudiar los índices."),
+            Note(MaterialIconKind.InformationOutline, "Con la cuenta de práctica (gratis, desde cualquier país) la historia tick a tick de TODAS las bolsas de EE.UU. desde 2016 es gratis (salvo los últimos 15 minutos), más órdenes vía Trading API v2."),
+            paper,
             TwoColumns(Ui.Field("API key ID", key), Ui.Field("Secret key", secret)),
             Ui.Field("Datos en vivo", live),
             Ui.H(16, Link("Crear cuenta de práctica", "https://app.alpaca.markets/signup"), Link("Dónde están las claves", "https://app.alpaca.markets/paper/dashboard/overview")),
-            Note(MaterialIconKind.ShieldKeyOutline, "Trading Hub usa las claves solo para datos (no manda órdenes a Alpaca)."));
+            Note(MaterialIconKind.ShieldKeyOutline, $"Las claves se guardan en {Os.SecretStore}. En modo Paper podés operar directo; en Live requiere autorización abajo."),
+            RealOrderGuards(p, paper, 1m, "0.####", apply, "Con una cuenta real de Alpaca las órdenes mueven dinero de verdad. Probá primero en Paper."));
     }
 
     /// <summary>Databento: API key (historia de futuros de CME desde 2010, pago por uso con créditos de regalo).</summary>
@@ -1148,19 +1456,61 @@ internal sealed class ConnectionsView : UserControl, IPage
 
     private Control IbSection(ConnectionProfile p, List<Action> apply)
     {
+        var mode = new ComboBox { MinWidth = 360 };
+        mode.Items.Add(new ComboBoxItem { Content = "Client Portal API (datos + órdenes, puerto 5000)", Tag = IbMode.ClientPortal });
+        mode.Items.Add(new ComboBoxItem { Content = "TWS / IB Gateway (solo prueba TCP)", Tag = IbMode.TwsProbe });
+        mode.SelectedItem = mode.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (IbMode)i.Tag! == p.IbMode) ?? mode.Items[0];
+
+        var paper = new ToggleSwitch { IsChecked = p.Testnet, OnContent = "Cuenta Paper (simulada)", OffContent = "Cuenta real" };
         var host = new TextBox { Text = p.IbHost };
         var port = new NumericUpDown { Value = p.IbPort, Minimum = 1, Maximum = 65535, FormatString = "0" };
         var client = new NumericUpDown { Value = p.IbClientId, Minimum = 0, Maximum = 999, FormatString = "0" };
+        var account = new TextBox { Text = p.IbAccountId, Watermark = "vacío = cuenta seleccionada" };
+        var symbols = new TextBox { Text = string.Join(", ", p.IbSymbols), Watermark = "AAPL, MSFT, NVDA, SPY, QQQ…" };
+
+        var clientField = Ui.Field("Client ID", client);
+        var cpFields = Ui.V(12,
+            paper,
+            Ui.Field("Cuenta IBKR (opcional)", account),
+            Ui.Field("Símbolos para el buscador", symbols),
+            Link("Descargar Client Portal Gateway", "https://www.interactivebrokers.com/en/trading/ib-api.php"),
+            RealOrderGuards(p, paper, 1m, "0.##", apply, "Con una cuenta real de Interactive Brokers las órdenes mueven dinero de verdad. Probá primero en Paper."));
+        var cpNote = Note(MaterialIconKind.InformationOutline, "Iniciá el Client Portal Gateway oficial de IBKR y autenticá tu sesión en https://127.0.0.1:5000 desde el navegador. Trading Hub acepta el certificado TLS autofirmado únicamente en loopback local (127.0.0.1 / localhost).");
+        var twsNote = Note(MaterialIconKind.InformationOutline, "Abrí TWS o IB Gateway y habilitá la API (Configure → API → Settings). Puertos habituales: 7497 TWS paper, 7496 TWS real, 4002 Gateway paper. En este modo solo se verifica la conexión TCP.");
+
+        IbMode Selected() => (mode.SelectedItem as ComboBoxItem)?.Tag is IbMode m ? m : IbMode.ClientPortal;
+        void Sync(bool suggestPort)
+        {
+            bool cp = Selected() == IbMode.ClientPortal;
+            cpNote.IsVisible = cp;
+            cpFields.IsVisible = cp;
+            twsNote.IsVisible = !cp;
+            clientField.IsVisible = !cp;
+            if (suggestPort) port.Value = cp ? 5000 : 7497;
+        }
+
+        mode.SelectionChanged += (_, _) => Sync(suggestPort: true);
+        Sync(suggestPort: false);
+
         apply.Add(() =>
         {
+            p.IbMode = Selected();
+            p.Testnet = paper.IsChecked == true;
             p.IbHost = string.IsNullOrWhiteSpace(host.Text) ? "127.0.0.1" : host.Text.Trim();
-            p.IbPort = (int)(port.Value ?? 7497);
+            p.IbPort = (int)(port.Value ?? (p.IbMode == IbMode.ClientPortal ? 5000 : 7497));
             p.IbClientId = (int)(client.Value ?? 17);
+            p.IbAccountId = (account.Text ?? "").Trim();
+            p.IbSymbols = (symbols.Text ?? "").Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(s => s.ToUpperInvariant()).Distinct().ToList();
+            if (p.IbSymbols.Count == 0) p.IbSymbols = new List<string>(IbSettings.DefaultSymbols);
         });
         return Ui.V(14,
-            Ui.H2("Interactive Brokers (TWS / IB Gateway)"),
-            Note(MaterialIconKind.InformationOutline, "Abrí TWS o IB Gateway y habilitá la API (Configure → API → Settings). Puertos habituales: 7497 TWS paper, 7496 TWS real, 4002 Gateway paper. Por ahora Trading Hub solo verifica la conexión."),
+            Ui.H2("Interactive Brokers"),
+            Ui.Field("Modo de conexión", mode),
+            cpNote,
+            twsNote,
             TwoColumns(Ui.Field("Host", host), Ui.Field("Puerto", port)),
-            Ui.Field("Client ID", client));
+            clientField,
+            cpFields);
     }
 }

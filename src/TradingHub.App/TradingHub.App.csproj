@@ -39,5 +39,7 @@
     <AvaloniaResource Include="Assets/**" Exclude="Assets/*.icns;Assets/icon-512.png" />
     <!-- traducciones de la interfaz (las arma tools/TradingHub.I18n) -->
     <EmbeddedResource Include="Localization/*.json" LogicalName="TradingHub.App.Localization.%(Filename)%(Extension)" WithCulture="false" />
+    <!-- puente local oficial de MetaTrader 5 para Exness / MT5 -->
+    <None Include="..\..\tools\mt5-bridge\kvp_mt5_bridge.py" Link="tools\mt5-bridge\kvp_mt5_bridge.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
